@@ -109,6 +109,18 @@ absort -side 0 -o new.ab part3.txt part4.txt ...
 absort -merge -o store2.ab store.ab new.ab
 ```
 
+When there is no room for a merged copy, keep the store as it is and write only the pairs it does not have yet, as a second
+file to read after it (NFS_factory reads a list of `.ab` files in order). `-exclude` reads the store, which may be streamed
+from its `.xz`, alongside the new pairs and leaves out those it holds:
+
+```
+xz -dc store.ab.xz | absort -merge -exclude - -o add.ab new1.ab new2.ab ...
+```
+
+absort stops reading the exclude file after the last new pair, so xz can then end on SIGPIPE (exit status 141); any other
+nonzero status from xz means the store was not read whole, and absort itself stops with an error when the exclude file
+ends in a partial pair.
+
 **Survivors of gpusieve up to f764f7a** contain the lattice basis vector (a0, b0) of each special-q without a smoothness
 test (later versions test it like every other point). On a sieved side such as x - m with a large m its value is about
 m·b0, almost never smooth. Such a pair is small, so for a deg-4 SNFS number it is smooth on the algebraic side: every
@@ -360,7 +372,7 @@ of each special-q before the next, in ascending order of special-q, and does not
 | Tool | Purpose |
 |---|---|
 | `absort [-side S] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in ...` | Sorts `.ab` files and text files of `a,b` lines by (a, b), removes duplicates, and writes one `.ab` file (`-o -` for standard output). Needs 16 bytes of memory per pair, and uses at most 90% of the available memory (or `-mem GB`). If it needs more, it sorts in batches and merges them through temporary files of 8 bytes per pair in `-tmp DIR` (default: the output's folder). |
-| `absort -merge [-side S] -o out.ab sorted.ab ...` | Merges `.ab` files that are already sorted (as absort writes them) in one pass, with 3 MB of memory per input, and removes duplicates (`-` reads one input from standard input). The output must not be an input. |
+| `absort -merge [-side S] [-exclude sorted.ab] -o out.ab sorted.ab ...` | Merges `.ab` files that are already sorted (as absort writes them) in one pass, with 3 MB of memory per input, and removes duplicates (`-` reads one input, or the exclude file, from standard input). The output must not be an input. `-exclude` also leaves out the pairs of another sorted `.ab` file (of the same side, unless `-side` is given; not one of the inputs), so the output holds only what the inputs add to it. |
 | `absplit [-b B] [-side S] [-small s.ab] [-large l.ab] in.ab ...` | Splits `.ab` files by b, streaming: pairs with b < B (default 2^20) to `-small`, the others to `-large`, in input order (`-` reads standard input). `-side` sets the outputs' header side. |
 | `ab2keys file.ab ...` | Writes the pairs of `.ab` files as `a,b` lines. |
 | `gsc2ab [-o out.ab] in.gsc ...`, `gsc2ab -info in.gsc ...` | Turns compact files of `gpusieve -compact` into one `.ab` file (`-o -`: standard output), or lists their special-q and sizes. Checks each block's CRC. |

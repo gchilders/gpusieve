@@ -464,58 +464,107 @@ bool same_file(const std::string& x, const std::string& y)
 	return x != "-" && y != "-" && stat(x.c_str(), &s) == 0 && stat(y.c_str(), &t) == 0 && s.st_dev == t.st_dev && s.st_ino == t.st_ino;
 }
 
+// Opens a -merge input (or the -exclude file) and reads its header: false, with a message, if it is not an .ab file of
+// version 1. Its side goes to *s.
+bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s)
+{
+	if (same_file(m.name, outname))
+	{
+		fprintf(stderr, "absort: %s is an input and the output (with -merge, write to another file)\n", m.name.c_str());
+		return false;
+	}
+	m.f = m.name == "-" ? stdin : fopen(m.name.c_str(), "rb");
+	unsigned char h[AB_HEADER];
+	uint32_t version = 0;
+	if (!m.f || fread(h, 1, AB_HEADER, m.f) != AB_HEADER || memcmp(h, "NFAB", 4) != 0)
+	{
+		fprintf(stderr, "absort: %s is not an .ab file (-merge reads only .ab files)\n", m.name.c_str());
+		return false;
+	}
+	memcpy(&version, h + 4, 4);
+	memcpy(s, h + 8, 4);
+	if (version != 1)
+	{
+		fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", m.name.c_str(), version);
+		return false;
+	}
+	m.buf.resize(AB_RECORD << 18);
+	return true;
+}
+
 // Merges .ab files that are each sorted by (a, b), as absort writes them, into one, in one pass and with a buffer of 3 MB
-// per input, and removes the duplicates. An input that is not sorted stops the merge with an error.
-int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& outname)
+// per input, and removes the duplicates. An input that is not sorted stops the merge with an error. With an exclude file
+// (sorted too, read alongside, e.g. an existing store streamed from xz), the pairs that are in it are left out as well, so
+// the output holds only the pairs the exclude file does not have; it is read only as far as the merged pairs go.
+int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& outname, const std::string& exname)
 {
 	const double t0 = now();
+	const bool side_given = side >= 0;   // -side: the inputs and the exclude file may be of different sides
 	std::vector<MergeInput> in(inputs.size());
 	int in_side = -1;
 	for (size_t k = 0; k < inputs.size(); k++)
 	{
 		MergeInput& m = in[k];
 		m.name = inputs[k].name;
-		if (same_file(m.name, outname))
+		uint32_t s = 0;
+		if (!merge_open(m, outname, &s))
 		{
-			fprintf(stderr, "absort: %s is an input and the output (with -merge, write to another file)\n", m.name.c_str());
-			return 1;
-		}
-		m.f = m.name == "-" ? stdin : fopen(m.name.c_str(), "rb");
-		unsigned char h[AB_HEADER];
-		uint32_t version = 0, s = 0;
-		if (!m.f || fread(h, 1, AB_HEADER, m.f) != AB_HEADER || memcmp(h, "NFAB", 4) != 0)
-		{
-			fprintf(stderr, "absort: %s is not an .ab file (-merge reads only .ab files)\n", m.name.c_str());
-			return 1;
-		}
-		memcpy(&version, h + 4, 4);
-		memcpy(&s, h + 8, 4);
-		if (version != 1)
-		{
-			fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", m.name.c_str(), version);
 			return 1;
 		}
 		if (in_side < 0)
 		{
 			in_side = (int)s;
 		}
-		else if (in_side != (int)s && side < 0)
+		else if (in_side != (int)s && !side_given)
 		{
 			fprintf(stderr, "absort: the .ab inputs are of different sides (%s: %u); choose one with -side\n", m.name.c_str(), s);
 			return 1;
 		}
-		m.buf.resize(AB_RECORD << 18);
 	}
 	if (side < 0)
 	{
 		side = in_side;
 	}
+	MergeInput ex;
+	bool have_ex = false;
+	unsigned long long excluded = 0;
+	if (!exname.empty())
+	{
+		ex.name = exname;
+		uint32_t s = 0;
+		if (!merge_open(ex, outname, &s))
+		{
+			return 1;
+		}
+		if ((int)s != in_side && !side_given)
+		{
+			fprintf(stderr, "absort: the exclude file %s is of side %u, the inputs of side %d; choose one with -side\n",
+				ex.name.c_str(), s, in_side);
+			return 1;
+		}
+		for (const MergeInput& m : in)
+		{
+			if (same_file(ex.name, m.name))
+			{
+				fprintf(stderr, "absort: %s is an input and the exclude file (every pair would be left out)\n", ex.name.c_str());
+				return 1;
+			}
+		}
+		have_ex = merge_read(ex);
+	}
+	// Where the exclude file ended while input pairs were still to come (those were not checked against it).
+	bool ex_ended_early = false;
+	int64_t ex_end_a = 0;
+	uint32_t ex_end_b = 0;
 	FILE* out = outname == "-" ? stdout : fopen(outname.c_str(), "wb");
 	if (!out)
 	{
 		fprintf(stderr, "absort: cannot create %s\n", outname.c_str());
 		return 1;
 	}
+	// An output that is not a regular file (/dev/null, a pipe) is never removed after an error.
+	struct stat out_st;
+	const bool out_file = out != stdout && fstat(fileno(out), &out_st) == 0 && S_ISREG(out_st.st_mode);
 	char header[AB_HEADER];
 	const uint32_t hv[3] = { 1, (uint32_t)side, 0 };
 	memcpy(header, "NFAB", 4);
@@ -578,14 +627,56 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 		if (out != stdout)
 		{
 			fclose(out);
-			unlink(outname.c_str());
+			if (out_file)
+			{
+				unlink(outname.c_str());
+			}
 		}
 		return 1;
 	};
 	while (!heap.empty() && ok)
 	{
 		const Node top = heap[0];
-		if (!have_last || top.hi != last.hi || top.lo != last.lo)
+		bool skip = have_last && top.hi == last.hi && top.lo == last.lo;
+		if (!skip && !have_ex && !exname.empty() && !ex_ended_early)
+		{
+			// The exclude file had no pairs, or ended before this one: it and every later input pair go out unchecked.
+			ex_ended_early = true;
+			ex_end_a = (int64_t)(top.hi ^ (1ull << 63));
+			ex_end_b = top.lo;
+		}
+		if (!skip && have_ex)
+		{
+			// Bring the exclude file up to the pair: it is left out if the exclude file has it.
+			Node e{ (uint64_t)ex.a ^ (1ull << 63), ex.b, 0 };
+			while (e < top)
+			{
+				if (!merge_read(ex))
+				{
+					have_ex = false;
+					ex_ended_early = true;
+					ex_end_a = (int64_t)(top.hi ^ (1ull << 63));
+					ex_end_b = top.lo;
+					break;
+				}
+				const Node f{ (uint64_t)ex.a ^ (1ull << 63), ex.b, 0 };
+				if (f < e)
+				{
+					fprintf(stderr, "absort: the exclude file %s is not sorted by (a, b) (pair %llu); sort it with absort first\n",
+						ex.name.c_str(), ex.pairs);
+					return fail();
+				}
+				e = f;
+			}
+			if (have_ex && !(top < e))
+			{
+				skip = true;
+				excluded++;
+				last = top;
+				have_last = true;
+			}
+		}
+		if (!skip)
 		{
 			if (used == obuf.size())
 			{
@@ -619,6 +710,31 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 			sift_down(0);
 		}
 	}
+	// A read error ends an input (or the exclude file) like its end would: the output is then incomplete, and removed.
+	for (MergeInput& m : in)
+	{
+		if (ferror(m.f))
+		{
+			fprintf(stderr, "absort: reading %s failed\n", m.name.c_str());
+			return fail();
+		}
+	}
+	if (!exname.empty())
+	{
+		if (ferror(ex.f))
+		{
+			fprintf(stderr, "absort: reading the exclude file %s failed\n", ex.name.c_str());
+			return fail();
+		}
+		// A partial pair at its end: the exclude file was cut short (a damaged .xz, a stopped stream), not just shorter
+		// than the inputs, so the pairs after the cut were not left out.
+		if (ex.tail)
+		{
+			fprintf(stderr, "absort: the exclude file %s ends with %zu bytes of an incomplete pair after %llu pairs: it was cut "
+				"short\n", ex.name.c_str(), ex.tail, ex.pairs);
+			return fail();
+		}
+	}
 	ok = ok && fwrite(obuf.data(), 1, used, out) == used;
 	if (out != stdout)
 	{
@@ -631,6 +747,10 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 	if (!ok)
 	{
 		fprintf(stderr, "absort: writing %s failed\n", outname.c_str());
+		if (out_file)
+		{
+			unlink(outname.c_str());
+		}
 		return 1;
 	}
 	unsigned long long total = 0;
@@ -640,11 +760,6 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 		{
 			fprintf(stderr, "absort: warning: %s ends with %zu bytes of an incomplete pair (ignored)\n", m.name.c_str(), m.tail);
 		}
-		if (ferror(m.f))
-		{
-			fprintf(stderr, "absort: reading %s failed\n", m.name.c_str());
-			return 1;
-		}
 		fprintf(stderr, "absort: %s: %llu pairs\n", m.name.c_str(), m.pairs);
 		total += m.pairs;
 		if (m.f != stdin)
@@ -652,18 +767,41 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 			fclose(m.f);
 		}
 	}
-	fprintf(stderr, "absort: merged %llu pairs of %zu files; %llu duplicates removed, wrote %llu pairs (side %d) to %s in %.1f s\n",
-		total, in.size(), total - written, written, side, outname.c_str(), now() - t0);
+	if (!exname.empty())
+	{
+		fprintf(stderr, "absort: exclude file %s: %llu pairs read, %llu pairs of the inputs found in it and left out\n",
+			ex.name.c_str(), ex.pairs, excluded);
+		if (ex_ended_early)
+		{
+			fprintf(stderr, "absort: warning: the exclude file %s ended at pair %llu, before the inputs did: the input pairs "
+				"from %lld,%u on were not checked against it (fine if it has no pairs beyond them; if it was cut short, "
+				"its pairs after the cut are in the output)\n", ex.name.c_str(), ex.pairs, (long long)ex_end_a, ex_end_b);
+		}
+		if (ex.f != stdin)
+		{
+			fclose(ex.f);
+		}
+		fprintf(stderr, "absort: merged %llu pairs of %zu files; %llu duplicates and %llu excluded pairs removed, wrote %llu "
+			"pairs (side %d) to %s in %.1f s\n", total, in.size(), total - written - excluded, excluded, written, side,
+			outname.c_str(), now() - t0);
+	}
+	else
+	{
+		fprintf(stderr, "absort: merged %llu pairs of %zu files; %llu duplicates removed, wrote %llu pairs (side %d) to %s "
+			"in %.1f s\n", total, in.size(), total - written, written, side, outname.c_str(), now() - t0);
+	}
 	return 0;
 }
 
 int usage()
 {
 	fprintf(stderr, "usage: absort [-side 0|1] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
-		"       absort -merge [-side 0|1] -o out.ab sorted1.ab [sorted2.ab ...]\n"
+		"       absort -merge [-side 0|1] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
 		"  sorts the pairs of .ab and text (\"a,b\" lines) files by (a, b), removes duplicates, writes one .ab file;\n"
 		"  uses at most 90%% of the available memory (or -mem GB), and temporary files in DIR if it needs more.\n"
-		"  -merge: merges .ab files that are already sorted (absort output) in one pass, with little memory\n");
+		"  -merge: merges .ab files that are already sorted (absort output) in one pass, with little memory\n"
+		"  -exclude: with -merge, leaves out the pairs that are in this sorted .ab file too (\"-\": standard input),\n"
+		"     so the output is only what the inputs add to it\n");
 	return 1;
 }
 
@@ -674,7 +812,7 @@ int main(int argc, char** argv)
 	int side = -1, threads = omp_get_max_threads();
 	double mem_gb = 0;
 	bool merge = false;
-	std::string outname, tmpdir;
+	std::string outname, tmpdir, exname;
 	std::vector<Input> inputs;
 	for (int i = 1; i < argc; i++)
 	{
@@ -711,6 +849,15 @@ int main(int argc, char** argv)
 		{
 			outname = argv[++i];
 		}
+		else if (s == "-exclude" && i + 1 < argc)
+		{
+			exname = argv[++i];
+			if (exname.empty())
+			{
+				fprintf(stderr, "absort: -exclude needs a file name (\"-\" for standard input)\n");
+				return 1;
+			}
+		}
 		else if (s.size() > 1 && s[0] == '-')
 		{
 			return usage();
@@ -726,9 +873,24 @@ int main(int argc, char** argv)
 	{
 		return usage();
 	}
+	if (!exname.empty() && !merge)
+	{
+		fprintf(stderr, "absort: -exclude goes with -merge\n");
+		return 1;
+	}
 	if (merge)
 	{
-		return merge_sorted(inputs, side, outname);
+		int stdin_uses = exname == "-";
+		for (const Input& in : inputs)
+		{
+			stdin_uses += in.name == "-";
+		}
+		if (stdin_uses > 1)
+		{
+			fprintf(stderr, "absort: only one input can be standard input\n");
+			return 1;
+		}
+		return merge_sorted(inputs, side, outname, exname);
 	}
 	omp_set_num_threads(threads);
 	const bool to_stdout = outname == "-";
