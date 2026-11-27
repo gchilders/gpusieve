@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <parallel/algorithm>
 #include <chrono>
 #include <omp.h>
 #include <fcntl.h>
@@ -1139,7 +1140,10 @@ int main(int argc, char** argv)
 		wide.insert(wide.end(), w.begin(), w.end());
 		std::vector<Wide>().swap(w);
 	}
-	std::sort(wide.begin(), wide.end());
+	// The pairs with |a| >= 2^31 are sorted on every thread (in place, so no second copy in memory): at high special-q
+	// they are a quarter or more of all pairs, and a one-core std::sort of them made a sort of 5.7G pairs of x - 10^64
+	// at q 230M+ take ~460 s instead of ~330 s with 46 threads.
+	__gnu_parallel::sort(wide.begin(), wide.end(), __gnu_parallel::balanced_quicksort_tag());
 	wide.erase(std::unique(wide.begin(), wide.end()), wide.end());
 	size_t wide_low = (size_t)(std::partition_point(wide.begin(), wide.end(), [](const Wide& w) { return w.a < 0; }) - wide.begin());
 	if (!external)
