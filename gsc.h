@@ -1,7 +1,9 @@
 // Compact survivor files (.gsc), written by gpusieve -compact and turned into .ab files by gsc2ab.
 //
 // A 16-byte header: "GSC1", then version (1), the side of the .ab header to write (the side NFS_factory rebuilds) and logI,
-// as little-endian 32-bit integers. Then one block per special-q, in the order sieved:
+// as little-endian 32-bit integers. Version 2: the sieved side is symmetric (absym.h), its symmetry in bits 8-9 of the
+// logI word; gsc2ab writes the canonical form of each pair and the symmetry into the .ab header's flags (version 1
+// readers refuse such a file instead of misreading its logI). Then one block per special-q, in the order sieved:
 //
 //   varint q, varint r, zigzag varints a0 b0 a1 b1       the special-q, its root and its reduced lattice basis
 //   varint n, byte k, varint nbytes, nbytes of bits       n survivors as Golomb-Rice coded gaps (parameter k)

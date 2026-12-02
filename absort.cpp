@@ -6,8 +6,8 @@
 //
 // (xz -d or pixz -d return the .ab unchanged.)
 //
-//     absort [-side 0|1] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
-//     absort -merge [-side 0|1] -o out.ab sorted1.ab [sorted2.ab ...]
+//     absort [-side 0|1] [-sym none|even|recip|both] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
+//     absort -merge [-side 0|1] [-sym ...] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]
 //
 // Inputs: .ab files (recognized by their header) and text files whose lines start with "a,b": NFS_factory's
 // "format: keys", ab2keys output, or relations "a,b:..." (the rest of a line after b is ignored). Lines that do not start
@@ -25,6 +25,11 @@
 // input). They are merged in one pass with a buffer of 3 MB each, duplicates removed, for example to add a newly sorted
 // batch of pairs to an existing store without sorting the store again. An input that is not sorted stops the merge with
 // an error. The output must not be one of the inputs.
+// Symmetric stores (absym.h): .ab inputs whose header names a symmetry (gpusieve and gsc2ab on a symmetric side) hold one
+// pair per orbit; their pairs are put in canonical form before sorting, so an orbit found in two forms is kept once, and
+// the output's header names the symmetry. The .ab inputs must agree on it. -sym none|even|recip|both names it for text
+// inputs, or a larger one (e.g. both for even inputs). With -merge, the inputs and the exclude file must all have the
+// same symmetry (they are not re-canonicalized, which would break their order).
 //
 // Build: g++ -O3 -fopenmp -o absort absort.cpp
 #include <cstdio>
@@ -43,6 +48,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include "absym.h"
 
 namespace {
 
@@ -73,7 +79,7 @@ struct Input
 	const char* data = nullptr;
 	size_t size = 0;
 	bool ab = false;
-	uint32_t side = 0;
+	uint32_t side = 0, sym = 0;
 	unsigned long long pairs = 0, bad = 0;
 	size_t last_chunk = 0;
 };
@@ -142,6 +148,9 @@ size_t count_lines(const char* p, size_t len)
 	return c;
 }
 
+// The symmetry of the output (absym.h): every pair read is put in its canonical form (which never makes b larger).
+uint32_t g_sym = 0;
+
 // Parses the lines of [p, end): keys to out, pairs with a large a to wide. Returns the number of keys.
 size_t parse_text(const char* p, const char* end, uint64_t* out, std::vector<Wide>& wide, unsigned long long& pairs,
 	unsigned long long& bad)
@@ -180,14 +189,18 @@ size_t parse_text(const char* p, const char* end, uint64_t* out, std::vector<Wid
 		}
 		if (ok)
 		{
-			int64_t av = neg ? -(int64_t)a : (int64_t)a;
+			int64_t av = neg ? -(int64_t)a : (int64_t)a, bv = (int64_t)b;
+			if (g_sym)
+			{
+				absym::canon(g_sym, av, bv);
+			}
 			if (fits_key(av))
 			{
-				out[n++] = make_key(av, (uint32_t)b);
+				out[n++] = make_key(av, (uint32_t)bv);
 			}
 			else
 			{
-				wide.push_back({ av, (uint32_t)b });
+				wide.push_back({ av, (uint32_t)bv });
 			}
 			pairs++;
 		}
@@ -209,6 +222,12 @@ size_t parse_ab(const char* rec, size_t count, uint64_t* out, std::vector<Wide>&
 		uint32_t b;
 		memcpy(&a, rec, 8);
 		memcpy(&b, rec + 8, 4);
+		if (g_sym)
+		{
+			int64_t bv = b;
+			absym::canon(g_sym, a, bv);
+			b = (uint32_t)bv;
+		}
 		if (fits_key(a))
 		{
 			out[n++] = make_key(a, b);
@@ -466,8 +485,8 @@ bool same_file(const std::string& x, const std::string& y)
 }
 
 // Opens a -merge input (or the -exclude file) and reads its header: false, with a message, if it is not an .ab file of
-// version 1. Its side goes to *s.
-bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s)
+// version 1. Its side goes to *s, its symmetry (absym.h) to *sym.
+bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t* sym)
 {
 	if (same_file(m.name, outname))
 	{
@@ -484,6 +503,9 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s)
 	}
 	memcpy(&version, h + 4, 4);
 	memcpy(s, h + 8, 4);
+	uint32_t flags;
+	memcpy(&flags, h + 12, 4);
+	*sym = absym::from_flags(flags);
 	if (version != 1)
 	{
 		fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", m.name.c_str(), version);
@@ -497,18 +519,31 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s)
 // per input, and removes the duplicates. An input that is not sorted stops the merge with an error. With an exclude file
 // (sorted too, read alongside, e.g. an existing store streamed from xz), the pairs that are in it are left out as well, so
 // the output holds only the pairs the exclude file does not have; it is read only as far as the merged pairs go.
-int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& outname, const std::string& exname)
+int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const std::string& outname, const std::string& exname)
 {
 	const double t0 = now();
 	const bool side_given = side >= 0;   // -side: the inputs and the exclude file may be of different sides
 	std::vector<MergeInput> in(inputs.size());
-	int in_side = -1;
+	int in_side = -1, in_sym = -1;
+	auto sym_differs = [&](const std::string& name, uint32_t y) {
+		if (in_sym < 0)
+		{
+			in_sym = (int)y;
+		}
+		if ((int)y == in_sym && (sym_opt < 0 || sym_opt == in_sym))
+		{
+			return false;
+		}
+		fprintf(stderr, "absort: %s has the symmetry %s, %s %s (-merge needs one symmetry throughout)\n", name.c_str(),
+			absym::name(y), sym_opt >= 0 && (int)y == in_sym ? "-sym names" : "the files before it", absym::name(sym_opt >= 0 && (int)y == in_sym ? (uint32_t)sym_opt : (uint32_t)in_sym));
+		return true;
+	};
 	for (size_t k = 0; k < inputs.size(); k++)
 	{
 		MergeInput& m = in[k];
 		m.name = inputs[k].name;
-		uint32_t s = 0;
-		if (!merge_open(m, outname, &s))
+		uint32_t s = 0, y = 0;
+		if (!merge_open(m, outname, &s, &y) || sym_differs(m.name, y))
 		{
 			return 1;
 		}
@@ -532,8 +567,8 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 	if (!exname.empty())
 	{
 		ex.name = exname;
-		uint32_t s = 0;
-		if (!merge_open(ex, outname, &s))
+		uint32_t s = 0, y = 0;
+		if (!merge_open(ex, outname, &s, &y) || sym_differs(ex.name, y))
 		{
 			return 1;
 		}
@@ -567,7 +602,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 	struct stat out_st;
 	const bool out_file = out != stdout && fstat(fileno(out), &out_st) == 0 && S_ISREG(out_st.st_mode);
 	char header[AB_HEADER];
-	const uint32_t hv[3] = { 1, (uint32_t)side, 0 };
+	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags((uint32_t)std::max(in_sym, 0)) };
 	memcpy(header, "NFAB", 4);
 	memcpy(header + 4, hv, 12);
 	bool ok = fwrite(header, 1, AB_HEADER, out) == AB_HEADER;
@@ -796,13 +831,14 @@ int merge_sorted(const std::vector<Input>& inputs, int side, const std::string& 
 
 int usage()
 {
-	fprintf(stderr, "usage: absort [-side 0|1] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
-		"       absort -merge [-side 0|1] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
+	fprintf(stderr, "usage: absort [-side 0|1] [-sym none|even|recip|both] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
+		"       absort -merge [-side 0|1] [-sym ...] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
 		"  sorts the pairs of .ab and text (\"a,b\" lines) files by (a, b), removes duplicates, writes one .ab file;\n"
 		"  uses at most 90%% of the available memory (or -mem GB), and temporary files in DIR if it needs more.\n"
 		"  -merge: merges .ab files that are already sorted (absort output) in one pass, with little memory\n"
 		"  -exclude: with -merge, leaves out the pairs that are in this sorted .ab file too (\"-\": standard input),\n"
-		"     so the output is only what the inputs add to it\n");
+		"     so the output is only what the inputs add to it\n"
+		"  -sym: a symmetric store (one pair per orbit, see absym.h); default: the symmetry in the .ab inputs' headers\n");
 	return 1;
 }
 
@@ -810,7 +846,7 @@ int usage()
 
 int main(int argc, char** argv)
 {
-	int side = -1, threads = omp_get_max_threads();
+	int side = -1, sym_opt = -1, threads = omp_get_max_threads();
 	double mem_gb = 0;
 	bool merge = false;
 	std::string outname, tmpdir, exname;
@@ -826,6 +862,14 @@ int main(int argc, char** argv)
 		{
 			side = atoi(argv[++i]);
 			if (side != 0 && side != 1)
+			{
+				return usage();
+			}
+		}
+		else if (s == "-sym" && i + 1 < argc)
+		{
+			sym_opt = absym::parse_name(argv[++i]);
+			if (sym_opt < 0)
 			{
 				return usage();
 			}
@@ -891,7 +935,7 @@ int main(int argc, char** argv)
 			fprintf(stderr, "absort: only one input can be standard input\n");
 			return 1;
 		}
-		return merge_sorted(inputs, side, outname, exname);
+		return merge_sorted(inputs, side, sym_opt, outname, exname);
 	}
 	omp_set_num_threads(threads);
 	const bool to_stdout = outname == "-";
@@ -910,7 +954,7 @@ int main(int argc, char** argv)
 
 	// Map the inputs and cut them into chunks.
 	std::vector<Chunk> chunks;
-	int ab_side = -1;
+	int ab_side = -1, ab_sym = -1;
 	for (int f = 0; f < (int)inputs.size(); f++)
 	{
 		Input& in = inputs[f];
@@ -941,6 +985,9 @@ int main(int argc, char** argv)
 			uint32_t version;
 			memcpy(&version, in.data + 4, 4);
 			memcpy(&in.side, in.data + 8, 4);
+			uint32_t flags;
+			memcpy(&flags, in.data + 12, 4);
+			in.sym = absym::from_flags(flags);
 			if (version != 1)
 			{
 				fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", in.name.c_str(), version);
@@ -954,6 +1001,22 @@ int main(int argc, char** argv)
 			{
 				fprintf(stderr, "absort: the .ab inputs are of different sides (%s: %u); choose one with -side\n",
 					in.name.c_str(), in.side);
+				return 1;
+			}
+			if (ab_sym < 0)
+			{
+				ab_sym = (int)in.sym;
+			}
+			else if (ab_sym != (int)in.sym && sym_opt < 0)
+			{
+				fprintf(stderr, "absort: the .ab inputs have different symmetries (%s: %s, before it: %s); choose one with -sym\n",
+					in.name.c_str(), absym::name(in.sym), absym::name((uint32_t)ab_sym));
+				return 1;
+			}
+			if (sym_opt >= 0 && (in.sym & ~(uint32_t)sym_opt))
+			{
+				fprintf(stderr, "absort: %s holds one pair per orbit of the symmetry %s; -sym %s would lose pairs\n",
+					in.name.c_str(), absym::name(in.sym), absym::name((uint32_t)sym_opt));
 				return 1;
 			}
 			size_t records = (in.size - AB_HEADER) / AB_RECORD;
@@ -994,6 +1057,11 @@ int main(int argc, char** argv)
 	if (side < 0)
 	{
 		side = ab_side >= 0 ? ab_side : 0;
+	}
+	g_sym = sym_opt >= 0 ? (uint32_t)sym_opt : ab_sym > 0 ? (uint32_t)ab_sym : 0;
+	if (g_sym)
+	{
+		fprintf(stderr, "absort: symmetric store (%s): pairs in canonical form, one per orbit\n", absym::name(g_sym));
 	}
 
 	// Bounds of the chunks (lines or records), and batches of chunks that fit into memory.
@@ -1168,7 +1236,7 @@ int main(int argc, char** argv)
 	}
 	const bool positioned = S_ISREG(ost.st_mode);
 	char header[AB_HEADER];
-	const uint32_t hv[3] = { 1, (uint32_t)side, 0 };
+	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags(g_sym) };
 	memcpy(header, "NFAB", 4);
 	memcpy(header + 4, hv, 12);
 	bool ok = write_all(fd, header, AB_HEADER, 0, positioned);

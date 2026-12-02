@@ -23,8 +23,8 @@ finds the same relations as las.
 ## Build
 
 ```
-make            gpusieve, absort, absplit, ab2keys and gsc2ab
-make tools      only absort, absplit, ab2keys and gsc2ab (no CUDA needed)
+make            gpusieve, absort, absplit, ab2keys, gsc2ab and abexpand
+make tools      only absort, absplit, ab2keys, gsc2ab and abexpand (no CUDA needed)
 ```
 
 | Setting | Meaning |
@@ -133,6 +133,8 @@ NFS_factory_gpu storecheck.poly small.ab small.k
 absort -side 0 -o store.ab small.k large.ab
 ```
 
+(For a symmetric store, see [Symmetric polynomials](#symmetric-polynomials): give absort `-sym` when its inputs are text.)
+
 ### 5. Use the store for a number
 
 `number.poly` holds the number's own polynomial pair: its algebraic side, and the shared rational side. Add
@@ -142,6 +144,10 @@ absort -side 0 -o store.ab small.k large.ab
 NFS_factory_gpu number.poly store.ab rels.txt
 ```
 
+A symmetric store (see [Symmetric polynomials](#symmetric-polynomials)) goes through abexpand first:
+`abexpand store.ab | NFS_factory_gpu number.poly - rels.txt`. An NFS_factory without a check of the header flags reads
+it without complaint and finds only a half or a quarter of the relations.
+
 ### 6. Share the store
 
 Sorted by absort, an `.ab` file compresses best with xz's delta filter (about 28 bits per pair), and stays a plain `.ab`
@@ -150,6 +156,7 @@ file when unpacked:
 ```
 xz -T0 -k --block-size=128MiB --delta=dist=12 --lzma2=preset=6,lc=1,lp=2,pb=2 store.ab
 xz -T0 -dc store.ab.xz | NFS_factory_gpu number.poly - rels.txt
+xz -T0 -dc store.ab.xz | abexpand | NFS_factory_gpu number.poly - rels.txt       (a symmetric store)
 ```
 
 ### Algebraic store
@@ -158,6 +165,34 @@ For a shared algebraic side, `sieve.poly` holds the shared polynomial (`c0` ... 
 rational side `Y1: 2`, `Y0: -1`, with `n` the resultant `|2^d * f(1/2)|`. Sieve with `-side 1` and
 `-lim 2^lpba`. `check.poly` has `side: 1` and the bounds of the algebraic side. Build the store with `absort -side 1`.
 Each number's poly file then holds the shared polynomial and the number's own `Y0`, `Y1`, with `side: 0`.
+
+### Symmetric polynomials
+
+When the sieved side's polynomial is even (every odd coefficient 0, as `x^8 + 1`) or reciprocal (`c_k = c_(d-k)` for every
+k, or `c_k = -c_(d-k)` for every k, with `skew: 1`), the pairs of one special-q root map onto those of another: `(a,b)` to
+`(-a,b)` from root r to -r, and `(a,b)` to `(b,a)` from r to 1/r. gpusieve sees this in `sieve.poly` by itself, sieves only
+the special-q roots that are the least of their orbit `{r, -r, 1/r, -1/r}` (half the work, or a quarter for both), and
+writes each pair in a canonical form: `(|a|, b)` for even, `(a, b)` with `|a| >= b` for reciprocal, `(max(|a|,b), min(|a|,b))`
+for both. The `.ab` header names the symmetry (bits 1-2 of its flags; `.gsc` files are of version 2). absort keeps the
+canonical form, so each orbit is stored once, and `abexpand` writes every pair of each orbit for NFS_factory:
+
+```
+xz -T0 -dc store.ab.xz | abexpand | NFS_factory_gpu number.poly - rels.txt
+```
+
+NFS_factory ignores the header's flags, and would read the canonical pairs alone (half or a quarter of the relations),
+unless it is patched to refuse a file whose flags have bits 1-2 set (a check in `read_batch_from_ab_file`). NFS_factory's text output (`format: keys`)
+carries no flags, so when a symmetric survivor file is checked and the smooth pairs sorted again, name the symmetry:
+`absort -side 1 -sym both -o store.ab c.txt`.
+
+The sieve region of a special-q is not exactly the image of its partners' regions (J also depends on the dummy side's
+values, such as 2a - b, which have no symmetry), so a symmetric run finds a slightly different set of orbits than a full
+one: in tests up to 0.9% of the orbits differ each way, for a net change of -0.2% to +0.02% of the pairs.
+
+`-nosym` sieves every root and writes every pair as before. Symmetry is not used with `-qfile` or a checked dummy side
+(a store of a shared side wants `-dummybits 0`). Under BOINC, a symmetric work unit gives a `.gsc` of version 2, which
+gsc2ab before this version rejects (exit status 2, so the validator marks the result invalid): update gsc2ab on the server
+before sending symmetric work to clients of this version, or give those work units `-nosym`.
 
 ### Which side the header names
 
@@ -371,10 +406,11 @@ of each special-q before the next, in ascending order of special-q, and does not
 
 | Tool | Purpose |
 |---|---|
-| `absort [-side S] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in ...` | Sorts `.ab` files and text files of `a,b` lines by (a, b), removes duplicates, and writes one `.ab` file (`-o -` for standard output). Needs 16 bytes of memory per pair, and uses at most 90% of the available memory (or `-mem GB`). If it needs more, it sorts in batches and merges them through temporary files of 8 bytes per pair in `-tmp DIR` (default: the output's folder). |
+| `absort [-side S] [-sym none\|even\|recip\|both] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in ...` | Sorts `.ab` files and text files of `a,b` lines by (a, b), removes duplicates, and writes one `.ab` file (`-o -` for standard output). Needs 16 bytes of memory per pair, and uses at most 90% of the available memory (or `-mem GB`). If it needs more, it sorts in batches and merges them through temporary files of 8 bytes per pair in `-tmp DIR` (default: the output's folder). A symmetric store (header flags) is kept in canonical form; `-sym` names the symmetry for text inputs. |
 | `absort -merge [-side S] [-exclude sorted.ab] -o out.ab sorted.ab ...` | Merges `.ab` files that are already sorted (as absort writes them) in one pass, with 3 MB of memory per input, and removes duplicates (`-` reads one input, or the exclude file, from standard input). The output must not be an input. `-exclude` also leaves out the pairs of another sorted `.ab` file (of the same side, unless `-side` is given; not one of the inputs), so the output holds only what the inputs add to it. |
-| `absplit [-b B] [-side S] [-small s.ab] [-large l.ab] in.ab ...` | Splits `.ab` files by b, streaming: pairs with b < B (default 2^20) to `-small`, the others to `-large`, in input order (`-` reads standard input). `-side` sets the outputs' header side. |
+| `absplit [-b B] [-side S] [-small s.ab] [-large l.ab] in.ab ...` | Splits `.ab` files by b, streaming: pairs with b < B (default 2^20) to `-small`, the others to `-large`, in input order (`-` reads standard input). `-side` sets the outputs' header side; the symmetry flags are passed on. |
 | `ab2keys file.ab ...` | Writes the pairs of `.ab` files as `a,b` lines. |
+| `abexpand [-o out.ab] [in.ab ...]` | Streams a symmetric store (one pair per orbit) out as every pair of each orbit, for NFS_factory; copies a store without symmetry unchanged. Default: standard input to standard output. |
 | `gsc2ab [-o out.ab] in.gsc ...`, `gsc2ab -info in.gsc ...` | Turns compact files of `gpusieve -compact` into one `.ab` file (`-o -`: standard output), or lists their special-q and sizes. Checks each block's CRC. |
 | `lastq.py poly file.ab Q0 Q1 [-side S]` | The special-q of the last pair of an interrupted run, to continue with `-q0`. |
 | `lasnorm.pl` | Rewrites CADO-format relations as las prints them, so that `sort -u` removes relations found by both. |

@@ -22,6 +22,10 @@
 //   enlarge the region of special-q sieved before
 //   -skip 0..3: no bucket entries (and in even rows no small-prime hits) at points whose i and j share 2, 3, 5 or 7,
 //   which are never written (default 3; the output is the same at every level). -noscale: see lscale below.
+//   Symmetric polynomials (see absym.h): if the sieved side is even (no odd coefficients) and/or reciprocal (c_k =
+//   +-c_(d-k), one sign, with skew 1), only the special-q roots that are the least of their orbit {r, -r, 1/r, -1/r} are
+//   sieved and every pair is written in its canonical form, with the symmetry in the output's header; abexpand turns such
+//   a store back into every pair for NFS_factory. Automatic (not with -qfile or a checked dummy side); -nosym turns it off.
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -42,6 +46,7 @@
 #include "boinc_glue.h"
 #include "gs_port.h"
 #include "gsc.h"
+#include "absym.h"
 
 // CUDA errors: those that a later attempt on the same host can get past (no device or out of memory while other programs
 // use the GPU, a display watchdog, an ECC error) make a BOINC task exit temporarily, to be restarted from its checkpoint;
@@ -114,6 +119,22 @@ static uint64_t invmod(uint64_t a, uint64_t m)  // m need not be prime; gcd(a,m)
 	int64_t t = 0, nt = 1; int64_t r = (int64_t)m, nr = (int64_t)(a % m);
 	while (nr) { int64_t q = r / nr, tmp = t - q * nt; t = nt; nt = tmp; tmp = r - q * nr; r = nr; nr = tmp; }
 	return (uint64_t)(t < 0 ? t + (int64_t)m : t);
+}
+
+// A special-q root r of a symmetric side is sieved iff it is the least of its orbit {r, -r (even), 1/r, -1/r (recip)}
+// mod q: the lattices of the others are its images under the symmetries. r = 0 (q | c0) is always kept: under recip
+// its partner is projective, which is not sieved.
+static bool keep_root(uint32_t sym, uint64_t q, uint64_t r)
+{
+	if (!sym || r == 0) return true;
+	uint64_t m = r;
+	if (sym & absym::EVEN) m = std::min(m, q - r);
+	if (sym & absym::RECIP) {
+		const uint64_t ri = invmod(r, q);
+		m = std::min(m, ri);
+		if (sym & absym::EVEN) m = std::min(m, q - ri);
+	}
+	return r == m;
 }
 
 // The sieved side: F(a,b) = sum c[k] a^k b^(d-k) (rational side: c = {Y0, Y1}), as decimal strings.
@@ -976,6 +997,7 @@ int main(int argc, char** argv)
 	int logI = 15, logIin = 0; uint64_t lim = 25000000; int mfb = 56; double slack = 12;   // logIin: A of -I A-B (0: none)
 	uint64_t q0 = 0, q1 = 0; long nrandom = 0; uint32_t tiny = 64, med = 2048; long long line_opt = -1; int verbose = 0; double dummy_bits = 0; int oldbuckets = 1;
 	int skip_level = 3, noscale = 0;   // see -skip, -noscale
+	bool nosym = false;                // see -nosym
 	int lanes = 1, bblocks = 0, rblocks = 0; double progress_s = 60; int side = -1; const char* dumpfb = nullptr; double maxout_m = 16;
 	long nparts_opt = 0;
 	int nthreads = (int)std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
@@ -1027,6 +1049,7 @@ int main(int argc, char** argv)
 		else if (s == "-parts") nparts_opt = atol(nxt());
 		else if (s == "-skip") skip_level = std::max(0, std::min(3, atoi(nxt())));
 		else if (s == "-noscale") noscale = 1;
+		else if (s == "-nosym") nosym = true;
 		else { fprintf(stderr, "unknown option %s\n", s.c_str()); return 1; }
 	}
 	if (!polyf || (!dumpfb && (!outf || (!qfile && (!q0 || !q1))))) { fprintf(stderr, "usage: see the top of gpusieve.cu\n"); return 1; }
@@ -1085,6 +1108,19 @@ int main(int argc, char** argv)
 		char buf[64]; snprintf(buf, sizeof buf, "a dummy, |value| < 2^%g", dummy_bits);
 		fprintf(stderr, "sieving side %d (degree %d) with the special-q on it; side %d: %s\n", side, sdeg, 1 - side,
 			other.empty() ? "absent" : dummy ? buf : dummy_bits > 0 ? "not checked (coefficients above 64 bits)" : "not checked (-dummybits 0)");
+	}
+	// a symmetric sieved side: one special-q root per orbit, canonical pairs (absym.h). Not with -qfile (las' special-q are
+	// taken as they are) or a checked dummy side (its values have no such symmetry).
+	uint32_t sym = absym::NONE;
+	{
+		const uint32_t found = poly_norm ? absym::detect(g_spoly, P.skew) : absym::NONE;
+		if (found && !nosym && !qfile && !dummy) {
+			sym = found;
+			fprintf(stderr, "side %d is symmetric (%s): sieving the special-q roots that are the least of their orbit, writing one "
+				"pair per orbit (expand the store with abexpand)\n", side, absym::name(sym));
+		} else if (found)
+			fprintf(stderr, "side %d is symmetric (%s), not used (%s)\n", side, absym::name(found),
+				nosym ? "-nosym" : qfile ? "-qfile" : "the dummy side is checked");
 	}
 	if (logI < 10 || logI > 19) { fprintf(stderr, "-I must be between 10 and 19\n"); return 1; }
 	if (logIin && qfile) { fprintf(stderr, "-I A-B cannot be used with -qfile\n"); return 1; }
@@ -1328,7 +1364,8 @@ int main(int argc, char** argv)
 				const size_t n = sample ? std::min<size_t>(primes.size() - done, 4096) : primes.size() - done;
 				std::vector<std::vector<uint64_t>> rr(n);
 				parallel_for(n, nthreads, [&](size_t t) { rr[t] = spoly_roots(primes[done + t]); });
-				for (size_t t = 0; t < n && (!sample || (long)qr.size() < nrandom); t++) for (uint64_t r : rr[t]) qr.push_back({primes[done + t], r});
+				for (size_t t = 0; t < n && (!sample || (long)qr.size() < nrandom); t++)
+					for (uint64_t r : rr[t]) if (keep_root(sym, primes[done + t], r)) qr.push_back({primes[done + t], r});
 				done += n;
 			}
 			std::sort(qr.begin(), qr.end());
@@ -1584,7 +1621,8 @@ int main(int argc, char** argv)
 			const int64_t i = hout[t].i, j = hout[t].j;
 			int64_t a = i * Q.a0 + j * Q.a1, b = i * Q.b0 + j * Q.b1;
 			if (b < 0) { a = -a; b = -b; }
-			if (b >= (1ll << 32)) { total_bigb++; continue; }
+			// symmetric side: the pair's canonical form, which is what is written (with -compact, gsc2ab makes it from the key)
+			if (sym ? !absym::canon(sym, a, b) : b >= (1ll << 32)) { total_bigb++; continue; }
 			if (a % q == 0 && b % q == 0) continue;
 			written++;
 			if (compact) { keys.push_back(((uint64_t)j << logI) | (uint64_t)(i + (I >> 1))); continue; }
@@ -1603,9 +1641,11 @@ int main(int argc, char** argv)
 			long double F = 0, pa = 1;
 			for (int t = 0; t <= sdeg; t++) { long double pb = 1; for (int u = t; u < sdeg; u++) pb *= (long double)b; F += sc[t] * pa * pb; pa *= (long double)a; }
 			const bool sieved_ok = F != 0 && (double)*s.hrow0 >= ((double)log2l(fabsl(F) / (long double)Q.q) - (double)(mfb + slack)) * lscale;
-			if (b > 0 && b < (1ll << 32) && g == 1 && dummy_ok && sieved_ok) {
+			int64_t ca = a, cb = b;     // its canonical form on a symmetric side
+			const bool b_ok = b > 0 && (sym ? absym::canon(sym, ca, cb) : b < (1ll << 32));
+			if (b_ok && g == 1 && dummy_ok && sieved_ok) {
 				if (compact) keys.push_back((uint64_t)(1 + (I >> 1)));    // (i,j) = (1,0)
-				else { uint32_t b32 = (uint32_t)b; memcpy(w, &a, 8); memcpy(w + 8, &b32, 4); w += 12; }
+				else { uint32_t b32 = (uint32_t)cb; memcpy(w, &ca, 8); memcpy(w + 8, &b32, 4); w += 12; }
 				written++;
 			}
 		}
@@ -1639,6 +1679,7 @@ int main(int argc, char** argv)
 		                     dummy_bits, (double)maxout, (double)tiny, (double)qs.size(), (double)compact};
 		mix(pv, sizeof pv);
 		if (lscale != 1) mix(&lscale, sizeof lscale);    // (so unscaled runs keep the checkpoints of earlier versions)
+		if (sym) mix(&sym, sizeof sym);                  // (likewise: a checkpoint of all roots is not one of fewer)
 	}
 	size_t k0 = 0;
 	if (ckptf && resume) {
@@ -1665,8 +1706,13 @@ int main(int argc, char** argv)
 		out = fopen(outf, "wb");
 		if (!out) { fprintf(stderr, "cannot write %s\n", outf); gs_boinc_finish(1); }
 		// header: version 1, the side whose factors NFS_factory rebuilds (the other side; NFS_factory checks the sieved one)
-		uint32_t header[4] = {0, 1, (uint32_t)(1 - side), 0}; memcpy(header, "NFAB", 4);
-		if (compact) { memcpy(header, "GSC1", 4); header[3] = (uint32_t)logI; }     // see gsc.h
+		// and the flags: a symmetric side's canonical pairs in bits 1-2 (absym.h)
+		uint32_t header[4] = {0, 1, (uint32_t)(1 - side), absym::to_flags(sym)}; memcpy(header, "NFAB", 4);
+		if (compact) {     // see gsc.h: version 2 with the symmetry in bits 8-9 of the logI word (version 1 without)
+			memcpy(header, "GSC1", 4);
+			header[1] = sym ? 2 : 1;
+			header[3] = (uint32_t)logI | (sym << 8);
+		}
 		fwrite(header, sizeof header, 1, out);
 	}
 	// flush the output to the disk (fsync fails with EINVAL on /dev/null and pipes: nothing to sync there)
@@ -1724,8 +1770,10 @@ int main(int argc, char** argv)
 		"(transform %.2f, buckets %.2f, rows %.2f ms; host waited %.1f ms), %.3g positions/s\n", qs.size(), (double)positions,
 		total_out, total_drop, sec, 1000 * sec / ndone, t_tr / ndone, t_bk / ndone, t_rows / ndone,
 		1000 * t_wait / ndone, (positions - positions0) / sec);
-	if (total_bigb) fprintf(stderr, "WARNING: %llu survivors with b >= 2^32 were left out (b has 32 bits in .ab files): use smaller special-q or I\n",
-		total_bigb);
+	if (total_bigb) fprintf(stderr, "WARNING: %llu survivors with b >= 2^32%s were left out (b has 32 bits in .ab files): use smaller special-q or I\n",
+		total_bigb, sym ? " in their canonical form" : "");
+	if (sym) fprintf(stderr, "the output holds one pair per orbit of the %s symmetry, in canonical form: expand it with abexpand for NFS_factory\n",
+		absym::name(sym));
 	if (total_trunc) fprintf(stderr, "WARNING: %llu special-q had more than %u survivors (-maxout %g); the rest of their survivors were lost\n",
 		total_trunc, maxout, maxout_m);
 	gs_boinc_finish(0);
