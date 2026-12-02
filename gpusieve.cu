@@ -47,6 +47,7 @@
 #include "gs_port.h"
 #include "gsc.h"
 #include "absym.h"
+#include "fproots.h"
 
 // CUDA errors: those that a later attempt on the same host can get past (no device or out of memory while other programs
 // use the GPU, a display watchdog, an ECC error) make a BOINC task exit temporarily, to be restarted from its checkpoint;
@@ -67,6 +68,7 @@
 
 typedef gs_i128 i128;
 #define MAXD 8                  // largest degree of the sieved polynomial
+static_assert(MAXD <= FP_MAXD, "fproots.h: FP_MAXD must cover MAXD");
 
 struct Poly {
 	std::string Y0s, Y1s = "1";   // rational side Y1*x + Y0, any size (decimal strings)
@@ -114,13 +116,6 @@ static uint64_t mod_str(const std::string& s, uint64_t m)
 	return neg ? (r ? m - r : 0) : r;
 }
 
-static uint64_t invmod(uint64_t a, uint64_t m)  // m need not be prime; gcd(a,m) = 1
-{
-	int64_t t = 0, nt = 1; int64_t r = (int64_t)m, nr = (int64_t)(a % m);
-	while (nr) { int64_t q = r / nr, tmp = t - q * nt; t = nt; nt = tmp; tmp = r - q * nr; r = nr; nr = tmp; }
-	return (uint64_t)(t < 0 ? t + (int64_t)m : t);
-}
-
 // A special-q root r of a symmetric side is sieved iff it is the least of its orbit {r, -r (even), 1/r, -1/r (recip)}
 // mod q: the lattices of the others are its images under the symmetries. r = 0 (q | c0) is always kept: under recip
 // its partner is projective, which is not sieved.
@@ -139,99 +134,6 @@ static bool keep_root(uint32_t sym, uint64_t q, uint64_t r)
 
 // The sieved side: F(a,b) = sum c[k] a^k b^(d-k) (rational side: c = {Y0, Y1}), as decimal strings.
 static std::vector<std::string> g_spoly;
-
-// ---------------------------------------------------------------- polynomials over F_p (p < 2^63), for the roots of F
-struct FPol { int deg = -1; uint64_t c[2 * MAXD + 1]; };     // coefficients low to high; deg -1: the zero polynomial
-struct Fp {
-	uint64_t p;
-	uint64_t mul(uint64_t a, uint64_t b) const { return p < (1ull << 32) ? a * b % p : gs_muladdmod(a, b, 0, p); }
-	uint64_t add(uint64_t a, uint64_t b) const { uint64_t s = a + b; return s >= p ? s - p : s; }
-	uint64_t sub(uint64_t a, uint64_t b) const { return a >= b ? a - b : a + (p - b); }
-	void trim(FPol& f) const { while (f.deg >= 0 && f.c[f.deg] == 0) f.deg--; }
-	void monic(FPol& f) const {
-		if (f.deg < 0) return;
-		uint64_t i = invmod(f.c[f.deg], p);
-		for (int k = 0; k <= f.deg; k++) f.c[k] = mul(f.c[k], i);
-	}
-	void rem(FPol& r, const FPol& m) const {              // r mod m, m monic
-		for (int k = r.deg; k >= m.deg; k--) {
-			uint64_t t = r.c[k];
-			if (t) for (int s = 0; s <= m.deg; s++) r.c[k - m.deg + s] = sub(r.c[k - m.deg + s], mul(t, m.c[s]));
-		}
-		if (r.deg >= m.deg) r.deg = m.deg - 1;
-		trim(r);
-	}
-	FPol mulmod(const FPol& a, const FPol& b, const FPol& m) const {
-		FPol r;
-		if (a.deg < 0 || b.deg < 0) return r;
-		r.deg = a.deg + b.deg;
-		for (int k = 0; k <= r.deg; k++) r.c[k] = 0;
-		for (int x = 0; x <= a.deg; x++) if (a.c[x]) for (int y = 0; y <= b.deg; y++) r.c[x + y] = add(r.c[x + y], mul(a.c[x], b.c[y]));
-		rem(r, m);
-		return r;
-	}
-	FPol powmod(const FPol& b, uint64_t e, const FPol& m) const {
-		FPol r; r.deg = 0; r.c[0] = 1;
-		if (m.deg == 0) { r.deg = -1; return r; }
-		for (int bit = 63 - gsc::clz64(e); bit >= 0; bit--) { r = mulmod(r, r, m); if (e >> bit & 1) r = mulmod(r, b, m); }
-		return r;
-	}
-	FPol gcd(FPol a, FPol b) const {
-		trim(a); trim(b);
-		while (b.deg >= 0) { monic(b); rem(a, b); std::swap(a, b); }
-		monic(a);
-		return a;
-	}
-	FPol divexact(FPol a, const FPol& m) const {          // a / m, m monic and dividing a
-		FPol q; q.deg = a.deg - m.deg;
-		for (int k = a.deg; k >= m.deg; k--) {
-			uint64_t t = a.c[k]; q.c[k - m.deg] = t;
-			if (t) for (int s = 0; s <= m.deg; s++) a.c[k - m.deg + s] = sub(a.c[k - m.deg + s], mul(t, m.c[s]));
-		}
-		return q;
-	}
-	void split(const FPol& g, std::vector<uint64_t>& out) const {   // g monic, a product of distinct linear factors; p odd
-		if (g.deg <= 0) return;
-		if (g.deg == 1) { out.push_back(g.c[0] ? p - g.c[0] : 0); return; }
-		for (uint64_t a = 1;; a++) {                      // Cantor-Zassenhaus: gcd(g, (x+a)^((p-1)/2) - 1)
-			FPol b; b.deg = 1; b.c[0] = a % p; b.c[1] = 1;
-			FPol w = powmod(b, (p - 1) / 2, g);
-			if (w.deg < 0) { w.deg = 0; w.c[0] = p - 1; } else w.c[0] = sub(w.c[0], 1);
-			trim(w);
-			FPol h = gcd(g, w);
-			if (h.deg > 0 && h.deg < g.deg) { split(h, out); split(divexact(g, h), out); return; }
-		}
-	}
-};
-
-// distinct roots in F_p of the polynomial with coefficients f[0..d] (reduced mod p), ascending; false if it is 0 mod p
-static bool roots_mod_p(const uint64_t* f, int d, uint64_t p, std::vector<uint64_t>& out)
-{
-	out.clear();
-	Fp F{p}; FPol g; g.deg = d;
-	for (int k = 0; k <= d; k++) g.c[k] = f[k];
-	F.trim(g);
-	if (g.deg < 0) return false;
-	if (g.deg == 0) return true;
-	if (p < 2048) {
-		for (uint64_t x = 0; x < p; x++) {
-			uint64_t v = 0;
-			for (int k = g.deg; k >= 0; k--) v = (v * x + g.c[k]) % p;
-			if (v == 0) out.push_back(x);
-		}
-		return true;
-	}
-	F.monic(g);
-	FPol x; x.deg = 1; x.c[0] = 0; x.c[1] = 1;
-	FPol h = F.powmod(x, p, g);                           // x^p - x mod g: its gcd with g is the product of the x - r
-	for (int k = h.deg + 1; k <= 1; k++) h.c[k] = 0;
-	if (h.deg < 1) h.deg = 1;
-	h.c[1] = F.sub(h.c[1], 1);
-	F.trim(h);
-	F.split(F.gcd(g, h), out);
-	std::sort(out.begin(), out.end());
-	return true;
-}
 
 // the sieved polynomial mod m
 static void spoly_mod(uint64_t m, uint64_t* f)
