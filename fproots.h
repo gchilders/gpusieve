@@ -19,11 +19,23 @@ static uint64_t invmod(uint64_t a, uint64_t m)  // m need not be prime; gcd(a,m)
 	return (uint64_t)(t < 0 ? t + (int64_t)m : t);
 }
 
+#if defined(_MSC_VER)
+#define FP_NOINLINE __declspec(noinline)
+#else
+#define FP_NOINLINE __attribute__((noinline))
+#endif
+
+// a * b mod p for p >= 2^32, kept out of line on purpose: Apple clang 21 (arm64, -O2 and -O3) vectorizes the loops of
+// Fp (rem, monic, ...) with this branch inline and drops it from the vector loop, so every product mod p > 2^32 came
+// out wrong there (GCC is fine). A call it cannot vectorize keeps those loops scalar; the 128-bit remainder is a
+// library call (__umodti3) anyway, and p < 2^32 still takes the inline branch.
+FP_NOINLINE static uint64_t fp_mulbig(uint64_t a, uint64_t b, uint64_t p) { return gs_muladdmod(a, b, 0, p); }
+
 // ---------------------------------------------------------------- polynomials over F_p (p < 2^63), for the roots of F
 struct FPol { int deg = -1; uint64_t c[2 * FP_MAXD + 1]; };     // coefficients low to high; deg -1: the zero polynomial
 struct Fp {
 	uint64_t p;
-	uint64_t mul(uint64_t a, uint64_t b) const { return p < (1ull << 32) ? a * b % p : gs_muladdmod(a, b, 0, p); }
+	uint64_t mul(uint64_t a, uint64_t b) const { return p < (1ull << 32) ? a * b % p : fp_mulbig(a, b, p); }
 	uint64_t add(uint64_t a, uint64_t b) const { uint64_t s = a + b; return s >= p ? s - p : s; }
 	uint64_t sub(uint64_t a, uint64_t b) const { return a >= b ? a - b : a + (p - b); }
 	void trim(FPol& f) const { while (f.deg >= 0 && f.c[f.deg] == 0) f.deg--; }
