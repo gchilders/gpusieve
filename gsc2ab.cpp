@@ -70,9 +70,11 @@ int main(int argc, char** argv)
 		uint32_t h[4];
 		if (R.avail() < 16 || memcmp(R.buf.data(), "GSC1", 4)) { fprintf(stderr, "%s: not a .gsc file\n", path); R.close(); return fail(2); }
 		memcpy(h, R.buf.data(), 16); R.pos = 16;
-		const uint32_t version = h[1], side = h[2], logI = h[3] & 0xff, sym = version == 2 ? (h[3] >> 8) & 3 : 0;
+		// version 2: the symmetry's kind in bits 8-9 of the logI word and a scale k > 1 in bits 16-23 (absym.h)
+		const uint32_t version = h[1], side = h[2], logI = h[3] & 0xff,
+			sym = version == 2 ? ((h[3] >> 8) & absym::KIND_MASK) | (((h[3] >> 16) & 0xff) << absym::SCALE_SHIFT) : 0;
 		if ((version != 1 && version != 2) || side > 2 || logI < 10 || logI > 19 || (version == 1 && h[3] > 0xff)
-		    || (version == 2 && (h[3] >> 10 || !sym))) {
+		    || (version == 2 && ((h[3] & 0xff00fc00u) || !(sym & absym::KIND_MASK) || !absym::valid(sym)))) {
 			fprintf(stderr, "%s: unknown version or header\n", path); R.close(); return fail(2);
 		}
 		if (side0 == ~0u) {

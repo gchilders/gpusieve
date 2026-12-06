@@ -3,7 +3,7 @@
 //     abexpand [-o out.ab] [in.ab ...]          (no inputs or -: standard input; no -o or -o -: standard output)
 //     xz -dc store.ab.xz | abexpand | NFS_factory_gpu N.poly - N.txt
 //
-// An input whose header names a symmetry (bits 1-2 of its flags) gives every pair of the orbit of each of its pairs (with
+// An input whose header names a symmetry (bits 1-2 of its flags, and a scale in bits 8-15) gives every pair of the orbit of each of its pairs (with
 // b < 2^32, each once), and the output header has these bits cleared; an input without one is copied unchanged. The
 // inputs are streamed and must agree on side and symmetry. Since the store holds each orbit once, the output holds each
 // pair once; it is no longer sorted.
@@ -63,6 +63,9 @@ int main(int argc, char** argv)
 			fprintf(stderr, "abexpand: %s is an .ab file of version %u, not 1\n", name, version); status = 1; if (f != stdin) fclose(f); break;
 		}
 		const uint32_t s = absym::from_flags(flags);
+		if (!absym::valid(s) || (s && !(s & absym::KIND_MASK))) {
+			fprintf(stderr, "abexpand: %s has an unknown symmetry in its flags (0x%x)\n", name, flags); status = 1; if (f != stdin) fclose(f); break;
+		}
 		if (side0 == ~0u) {
 			side0 = side; sym = s;
 			const uint32_t hv[3] = { 1, side, flags & ~absym::FLAG_MASK };

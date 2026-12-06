@@ -23,9 +23,10 @@
 //   -skip 0..3: no bucket entries (and in even rows no small-prime hits) at points whose i and j share 2, 3, 5 or 7,
 //   which are never written (default 3; the output is the same at every level). -noscale: see lscale below.
 //   Symmetric polynomials (see absym.h): if the sieved side is even (no odd coefficients) and/or reciprocal (c_k =
-//   +-c_(d-k), one sign, with skew 1), only the special-q roots that are the least of their orbit {r, -r, 1/r, -1/r} are
-//   sieved and every pair is written in its canonical form, with the symmetry in the output's header; abexpand turns such
-//   a store back into every pair for NFS_factory. Automatic (not with -qfile or a checked dummy side); -nosym turns it off.
+//   +-c_(d-k), one sign, with skew 1; or scaled by a prime k, e.g. x^8 + 16 with k = 2, with skew sqrt(k)), only the
+//   special-q roots that are the least of their orbit {r, -r, k/r, -k/r} are sieved and every pair is written in its
+//   canonical form, with the symmetry in the output's header; abexpand turns such a store back into every pair for
+//   NFS_factory. Automatic (not with -qfile or a checked dummy side); -nosym turns it off.
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -116,16 +117,18 @@ static uint64_t mod_str(const std::string& s, uint64_t m)
 	return neg ? (r ? m - r : 0) : r;
 }
 
-// A special-q root r of a symmetric side is sieved iff it is the least of its orbit {r, -r (even), 1/r, -1/r (recip)}
-// mod q: the lattices of the others are its images under the symmetries. r = 0 (q | c0) is always kept: under recip
-// its partner is projective, which is not sieved.
+// A special-q root r of a symmetric side is sieved iff it is the least of its orbit {r, -r (even), k/r, -k/r (recip,
+// k = 1 unless scaled)} mod q: the lattices of the others are its images under the symmetries. r = 0 (q | c0) is always
+// kept: under recip its partner is projective, which is not sieved.
 static bool keep_root(uint32_t sym, uint64_t q, uint64_t r)
 {
 	if (!sym || r == 0) return true;
 	uint64_t m = r;
 	if (sym & absym::EVEN) m = std::min(m, q - r);
 	if (sym & absym::RECIP) {
-		const uint64_t ri = invmod(r, q);
+		const uint64_t k = (uint64_t)absym::scale(sym);
+		if (k > 1 && q % k == 0) return true;
+		const uint64_t ri = k == 1 ? invmod(r, q) : gs_muladdmod(invmod(r, q), k % q, 0, q);
 		m = std::min(m, ri);
 		if (sym & absym::EVEN) m = std::min(m, q - ri);
 	}

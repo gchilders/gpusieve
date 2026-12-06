@@ -6,7 +6,7 @@
 //
 // (xz -d or pixz -d return the .ab unchanged.)
 //
-//     absort [-side 0|1] [-sym none|even|recip|both] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
+//     absort [-side 0|1] [-sym none|even|recip|both[:k]] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
 //     absort -merge [-side 0|1] [-sym ...] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]
 //
 // Inputs: .ab files (recognized by their header) and text files whose lines start with "a,b": NFS_factory's
@@ -148,7 +148,8 @@ size_t count_lines(const char* p, size_t len)
 	return c;
 }
 
-// The symmetry of the output (absym.h): every pair read is put in its canonical form (which never makes b larger).
+// The symmetry of the output (absym.h): every pair read is put in its canonical form (which makes b larger only for a
+// scaled reciprocal; a pair whose canonical b would not fit in 32 bits is dropped).
 uint32_t g_sym = 0;
 
 // Parses the lines of [p, end): keys to out, pairs with a large a to wide. Returns the number of keys.
@@ -190,9 +191,11 @@ size_t parse_text(const char* p, const char* end, uint64_t* out, std::vector<Wid
 		if (ok)
 		{
 			int64_t av = neg ? -(int64_t)a : (int64_t)a, bv = (int64_t)b;
-			if (g_sym)
+			if (g_sym && !absym::canon(g_sym, av, bv))
 			{
-				absym::canon(g_sym, av, bv);
+				bad++;   // its canonical form has no b below 2^32 (a scaled reciprocal can enlarge b)
+				p = nl ? nl + 1 : end;
+				continue;
 			}
 			if (fits_key(av))
 			{
@@ -225,7 +228,10 @@ size_t parse_ab(const char* rec, size_t count, uint64_t* out, std::vector<Wide>&
 		if (g_sym)
 		{
 			int64_t bv = b;
-			absym::canon(g_sym, a, bv);
+			if (!absym::canon(g_sym, a, bv))
+			{
+				continue;   // its canonical form has no b below 2^32 (only a scaled reciprocal can enlarge b)
+			}
 			b = (uint32_t)bv;
 		}
 		if (fits_key(a))
@@ -831,7 +837,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 
 int usage()
 {
-	fprintf(stderr, "usage: absort [-side 0|1] [-sym none|even|recip|both] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
+	fprintf(stderr, "usage: absort [-side 0|1] [-sym none|even|recip|both[:k]] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
 		"       absort -merge [-side 0|1] [-sym ...] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
 		"  sorts the pairs of .ab and text (\"a,b\" lines) files by (a, b), removes duplicates, writes one .ab file;\n"
 		"  uses at most 90%% of the available memory (or -mem GB), and temporary files in DIR if it needs more.\n"
@@ -1013,7 +1019,7 @@ int main(int argc, char** argv)
 					in.name.c_str(), absym::name(in.sym), absym::name((uint32_t)ab_sym));
 				return 1;
 			}
-			if (sym_opt >= 0 && (in.sym & ~(uint32_t)sym_opt))
+			if (sym_opt >= 0 && !absym::covers((uint32_t)sym_opt, in.sym))
 			{
 				fprintf(stderr, "absort: %s holds one pair per orbit of the symmetry %s; -sym %s would lose pairs\n",
 					in.name.c_str(), absym::name(in.sym), absym::name((uint32_t)sym_opt));

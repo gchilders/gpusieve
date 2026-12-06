@@ -4,37 +4,89 @@
 //   even:  every odd c_k is 0, so F(-a,b) = F(a,b);
 //   recip: c_k = c_(d-k) for every k, or c_k = -c_(d-k) for every k (one sign for all), and skew 1, so F(b,a) = +-F(a,b);
 //   both:  e.g. x^8 + 1; the group {1, a->-a, swap, both} has orbits of up to 4 pairs.
+// Scaled reciprocal (recip or both with a factor k, a prime 2 .. 255): c_(d-j) k^(d-j) c_d = c_0 c_j for every j, so
+// F(kb, a) = (c_0/c_d) F(a, b), e.g. x^8 + 16 (k = 2: 2^8 * 1 = 16 * 16) or x^8 + 81 (k = 3); the sieve region's skew must
+// be sqrt(k) (within 0.1%), at which the map is a similarity of the skewed plane. On coprime pairs the involution is
+// (a,b) -> (kb, a) if k does not divide a, else (b, a/k); the norm changes by a power of k only, so smoothness is kept.
+// It takes the lattice of (q, r) into that of (q, k/r). Unlike k = 1 the map scales the skewed plane (by sqrt(k) on pairs
+// with k not dividing a, by 1/sqrt(k) on the others), so the image of one special-q's sieve region is not its partner's:
+// a symmetric run misses the orbits whose only member in a sieved region lies in a partner's (k/r) region - for k = 2
+// those whose member in the lattice of r has a even and is 1 to sqrt(2) times the region's size. Measure it against a
+// -nosym run before building a store.
 // For an affine root r of F mod q, the lattice of (q, r) maps onto that of (q, -r) by (a,b) -> (-a,b) and onto that of
 // (q, 1/r) by (a,b) -> (b,a). gpusieve therefore sieves only the special-q roots that are the least of their orbit
-// {r, -r, 1/r, -1/r}, and writes each pair in its canonical form:
+// {r, -r, 1/r, -1/r} ({r, -r, k/r, -k/r} for a scale k), and writes each pair in its canonical form:
 //   even:  (|a|, b)
 //   recip: (a, b) with |a| >= b (else (sgn(a)*b, |a|))
 //   both:  (max(|a|,b), min(|a|,b))
+//   scaled recip / both (k > 1): the member with k not dividing a (else (sgn(a)*b, |a|/k)), then |a| for both
 // (and (0,1) as it is, since its swap (1,0) is no pair). The sieve region of a special-q is not exactly the image of its
 // partners' regions (J also depends on the other, dummy side's values, e.g. 2a - b, which have no such symmetry), so a
 // symmetric run finds a slightly different set of orbits than a full one: in tests up to 0.9% of the orbits differ each
 // way, for a net change of -0.2% to +0.02% of the pairs. The store's .ab header records the symmetry in bits 1-2 of its
-// flags word (bit 0 is NFS_factory's "validated"); .gsc files in bits 8-9 of their logI word, with version 2. absort
+// flags word (bit 0 is NFS_factory's "validated") and a scale k > 1 in bits 8-15; .gsc files in bits 8-9 of their logI
+// word and k in bits 16-23, with version 2 (version-2 readers before the scale refuse such a file). absort
 // sorts and deduplicates the canonical forms, and abexpand writes every pair of each orbit (with b < 2^32, each once)
 // for NFS_factory, so a store of one pair per orbit gives the relations of the full store.
 #pragma once
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cerrno>
 #include <cmath>
+#include <algorithm>
 #include <string>
 #include <vector>
 
 namespace absym {
 
+// A symmetry: EVEN and/or RECIP in bits 0-1, and for a scaled reciprocal its factor k (2 .. 255) in bits 8-15 (0: k = 1).
 enum : uint32_t { NONE = 0, EVEN = 1, RECIP = 2, BOTH = 3 };
+const uint32_t KIND_MASK = 3, SCALE_SHIFT = 8, SCALE_MASK = 0xffu << SCALE_SHIFT;
+inline uint32_t kind(uint32_t sym) { return sym & KIND_MASK; }
+inline int64_t scale(uint32_t sym) { const uint32_t k = (sym & SCALE_MASK) >> SCALE_SHIFT; return k ? k : 1; }
+inline bool is_prime_small(uint32_t k) { if (k < 2) return false; for (uint32_t p = 2; p * p <= k; p++) if (k % p == 0) return false; return true; }
+// a symmetry word as read from a file: a known kind, and a scale only with RECIP and only a prime
+inline bool valid(uint32_t sym)
+{
+	if (sym & ~(KIND_MASK | SCALE_MASK)) return false;
+	const uint32_t k = (sym & SCALE_MASK) >> SCALE_SHIFT;
+	return k == 0 || ((sym & RECIP) && is_prime_small(k));
+}
 
-const uint32_t FLAG_SHIFT = 1, FLAG_MASK = 3u << FLAG_SHIFT;   // in the .ab header's flags word
-inline uint32_t from_flags(uint32_t flags) { return (flags & FLAG_MASK) >> FLAG_SHIFT; }
-inline uint32_t to_flags(uint32_t sym) { return (sym & 3) << FLAG_SHIFT; }
-inline const char* name(uint32_t sym) { static const char* n[] = { "none", "even", "recip", "both" }; return n[sym & 3]; }
+const uint32_t FLAG_SHIFT = 1, FLAG_MASK = (3u << FLAG_SHIFT) | SCALE_MASK;   // in the .ab header's flags word
+inline uint32_t from_flags(uint32_t flags) { return ((flags >> FLAG_SHIFT) & KIND_MASK) | (flags & SCALE_MASK); }
+inline uint32_t to_flags(uint32_t sym) { return ((sym & KIND_MASK) << FLAG_SHIFT) | (sym & SCALE_MASK); }
+// "none", "even", "recip", "both", and "recip:k" / "both:k" for a scale k > 1
+inline const char* name(uint32_t sym)
+{
+	static const char* n[] = { "none", "even", "recip", "both" };
+	if (scale(sym) == 1) return n[sym & KIND_MASK];
+	static thread_local char buf[4][24];
+	static thread_local int next = 0;
+	char* b = buf[next++ & 3];
+	snprintf(b, sizeof buf[0], "%s:%lld", n[sym & KIND_MASK], (long long)scale(sym));
+	return b;
+}
 inline int parse_name(const std::string& s)
 {
-	for (uint32_t k = 0; k < 4; k++) if (s == name(k)) return (int)k;
+	const size_t c = s.find(':');
+	const std::string k0 = s.substr(0, c);
+	for (uint32_t t = 0; t < 4; t++) {
+		if (k0 != name(t)) continue;
+		if (c == std::string::npos) return (int)t;
+		char* e; const long k = strtol(s.c_str() + c + 1, &e, 10);
+		if (*e || k < 1 || k > 255) return -1;
+		const uint32_t sym = t | (k > 1 ? (uint32_t)k << SCALE_SHIFT : 0);
+		return valid(sym) ? (int)sym : -1;
+	}
 	return -1;
+}
+// true if a store canonical for sym holds every orbit of one canonical for in (no pair of in is lost by re-canonicalizing)
+inline bool covers(uint32_t sym, uint32_t in)
+{
+	if (in & ~sym & KIND_MASK) return false;
+	return !(in & RECIP) || scale(in) == scale(sym);
 }
 
 // an integer's decimal string ([+-]digits, blanks around it) as "-"? digits without "+" or leading zeros ("0" for zero);
@@ -56,6 +108,35 @@ inline std::string norm(const std::string& s)
 }
 inline std::string negate(const std::string& n) { return n == "0" ? n : n[0] == '-' ? n.substr(1) : "-" + n; }
 
+// The scale k > 1 of a scaled reciprocal F (see above), or 0: c_(d-j) k^(d-j) c_d = c_0 c_j for every j, with k a prime
+// up to 255 and the values within 2^62 (n: the normalized coefficients).
+inline uint32_t scaled_recip(const std::vector<std::string>& n)
+{
+	const int d = (int)n.size() - 1;
+	std::vector<int64_t> c;
+	for (const std::string& s : n) {
+		if (s.size() > 19) return 0;
+		char* e; errno = 0;
+		const long long v = strtoll(s.c_str(), &e, 10);
+		if (errno || *e) return 0;
+		c.push_back(v);
+	}
+	if (c[0] == 0 || c[d] == 0) return 0;
+	// k^d = (c_0/c_d)^2
+	const double kd = std::fabs((double)c[0] / (double)c[d]);
+	const long k = std::lround(std::pow(kd, 2.0 / d));
+	if (k < 2 || k > 255 || !is_prime_small((uint32_t)k)) return 0;
+	double cmax = 0;
+	for (int64_t v : c) cmax = std::max(cmax, std::fabs((double)v));
+	if (std::pow((double)k, d) * cmax * cmax >= std::ldexp(1.0, 62)) return 0;
+	int64_t kp = 1;   // k^(d-j), j from d down to 0
+	for (int j = d; j >= 0; j--) {
+		if (c[d - j] * kp * c[d] != c[0] * c[j]) return 0;
+		kp *= k;
+	}
+	return (uint32_t)k;
+}
+
 // The symmetry of F with coefficients c[0..d] (decimal strings) and the sieve region's skew.
 inline uint32_t detect(const std::vector<std::string>& c, double skew)
 {
@@ -74,12 +155,23 @@ inline uint32_t detect(const std::vector<std::string>& c, double skew)
 		}
 		recip = same || opp;
 	}
+	if (!recip) {   // a scaled reciprocal, at the skew sqrt(k)
+		const uint32_t k = scaled_recip(n);
+		if (k && std::fabs(skew / std::sqrt((double)k) - 1.0) < 1e-3)
+			return (even ? EVEN : 0) | RECIP | (k << SCALE_SHIFT);
+	}
 	return (even ? EVEN : 0) | (recip ? RECIP : 0);
 }
 
 // The canonical form of the pair (a, b), b > 0, in place. False if it has no b in 1 .. 2^32 - 1 (the pair is dropped).
 inline bool canon(uint32_t sym, int64_t& a, int64_t& b)
 {
+	const int64_t k = scale(sym);
+	if ((sym & RECIP) && k > 1) {   // the member with k not dividing a; b < 2^32 is checked below
+		if (a != 0 && a % k == 0) { const int64_t na = a < 0 ? -b : b; b = (a < 0 ? -a : a) / k; a = na; }
+		if (sym & EVEN) a = a < 0 ? -a : a;
+		return b > 0 && b < ((int64_t)1 << 32);
+	}
 	if (sym & EVEN) a = a < 0 ? -a : a;
 	if (sym & RECIP) {
 		const int64_t m = a < 0 ? -a : a;
@@ -100,8 +192,12 @@ inline int expand(uint32_t sym, int64_t a, int64_t b, int64_t out[4][2])
 	};
 	add(a, b);
 	if (sym & EVEN) add(-a, b);
-	if (sym & RECIP) add(b, a);
-	if (sym == BOTH) add(-b, a);
+	if (sym & RECIP) {   // (b, a) for k = 1; (kb, a) or (b, a/k) for a scale k
+		const int64_t k = scale(sym);
+		const int64_t sa = a % k == 0 ? b : k * b, sb = a % k == 0 ? a / k : a;
+		add(sa, sb);
+		if (sym & EVEN) add(-sa, sb);
+	}
 	return n;
 }
 

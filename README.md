@@ -189,6 +189,18 @@ The sieve region of a special-q is not exactly the image of its partners' region
 values, such as 2a - b, which have no symmetry), so a symmetric run finds a slightly different set of orbits than a full
 one: in tests up to 0.9% of the orbits differ each way, for a net change of -0.2% to +0.02% of the pairs.
 
+A scaled reciprocal is found too: `c_(d-j) k^(d-j) c_d = c_0 c_j` for every j with k a prime up to 255, so that
+`F(kb, a) = (c_0/c_d) F(a, b)`, as `x^8 + 16` (k = 2) or `x^8 + 81` (k = 3), when `sieve.poly` has `skew:` sqrt(k) (to 0.1%).
+The map is `(a,b)` to `(kb, a)` if k does not divide a, else to `(b, a/k)`, and takes the root r to k/r; the norm changes by a
+power of k only. Orbits are `{r, -r, k/r, -k/r}` as before, the canonical pair is the member whose a k does not divide (then
+`|a|` if the side is also even), and the symmetry is named `recip:k` or `both:k` (`absort -sym both:2`). The `.ab` header
+holds k in bits 8-15 of the flags and a `.gsc` file in bits 16-23 of its logI word; gsc2ab and abexpand before this
+version must not be used on such files (the old gsc2ab refuses them, the old abexpand would expand them as k = 1).
+Unlike k = 1 the map scales the skewed plane by sqrt(k), so the image of a special-q's region is not its partner's: on
+`x^8 + 16` at I 16 (T4 test, q 5M and 300M) the symmetric run sieved a quarter of the special-q and found 87% of the full
+run's orbits and none it lacks, while the expanded pairs (about 92% in common) came to the same number as the full run's
+(18.04M against 18.05M), the images of the orbits it found standing in for the orbits it missed.
+
 `-nosym` sieves every root and writes every pair as before. Symmetry is not used with `-qfile` or a checked dummy side
 (a store of a shared side wants `-dummybits 0`). Under BOINC, a symmetric work unit gives a `.gsc` of version 2, which
 gsc2ab before this version rejects (exit status 2, so the validator marks the result invalid): update gsc2ab on the server

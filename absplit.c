@@ -32,7 +32,7 @@
 #define RECORD 12
 #define IN_SIZE ((size_t)RECORD << 20)    // 12 MB of whole records
 #define OUT_SIZE ((size_t)RECORD << 19)
-#define SYM_FLAGS 6u                       // bits 1-2 of the header's flags: the symmetry (absym.h)
+#define SYM_FLAGS 0xff06u                  // bits 1-2 of the header's flags: the symmetry; 8-15: its scale (absym.h)
 
 typedef struct
 {
@@ -201,8 +201,8 @@ int main(int argc, char** argv)
 		}
 		else if (in_flags != out_flags)
 		{
-			fprintf(stderr, "absplit: %s has the symmetry flags %u, the inputs before it %u (see absym.h)\n", name,
-				in_flags >> 1, out_flags >> 1);
+			fprintf(stderr, "absplit: %s has the symmetry flags 0x%x, the inputs before it 0x%x (see absym.h)\n", name,
+				in_flags, out_flags);
 			status = 1;
 			if (f != stdin) fclose(f);
 			break;
