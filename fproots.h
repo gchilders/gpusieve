@@ -1,6 +1,7 @@
 // fproots.h: roots of polynomials over F_p (p < 2^63), for gpusieve's factor base and special-q: the general routine
-// (x^p - x mod f, then Cantor-Zassenhaus) and a fast path for binomials c_d x^d + c_0. Host code; tests/roots_test.cpp
-// compares the two over every prime of a range.
+// (x^p - x mod f, then Cantor-Zassenhaus) and fast paths for binomials c_d x^d + c_0 and for cyclotomic polynomials
+// c Phi_n(x) (x^8 - x^7 + x^5 - x^4 + x^3 - x + 1 = Phi_15 and the like). Host code; tests/roots_test.cpp compares the
+// fast paths with the general routine over every prime of a range.
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -192,8 +193,95 @@ static bool binomial_roots(const Fp& F, uint64_t cd, uint64_t c0, int d, std::ve
 	return true;
 }
 
+// ---------------------------------------------------------------- roots of a cyclotomic polynomial c Phi_n(x) over F_p
+// For p not dividing n the roots of Phi_n mod p are the elements of order exactly n of F_p^*, which is cyclic of order
+// p - 1: none unless n | p - 1, and then all phi(n) = d of them, zeta^k (gcd(k, n) = 1) for any one zeta of order n,
+// a power h^((p-1)/n). One power per prime (most need none: p = 1 mod 15 for 1/8 of them) instead of the general
+// routine's x^p mod f: Phi_15 at lim 2^30 took 98 s of factor-base setup on a T4 host. Every root found is checked
+// (it is a root of the reduced polynomial, d distinct roots); any failure falls back to the general routine.
+
+struct FpCyclo { int n, d; int8_t c[FP_MAXD + 1]; };   // Phi_n, degree d = phi(n), coefficients low to high
+
+// Phi_n for every n with 2 <= phi(n) <= FP_MAXD (n = 3 .. 30), by Phi_n = (x^n - 1) / prod_{m | n, m < n} Phi_m
+static const std::vector<FpCyclo>& fp_cyclotomics()
+{
+	static const std::vector<FpCyclo> tab = [] {
+		std::vector<std::vector<int64_t>> phi(64);
+		std::vector<FpCyclo> t;
+		for (int n = 1; n < 64; n++) {
+			std::vector<int64_t> a(n + 1, 0); a[n] = 1; a[0] = -1;                 // x^n - 1
+			for (int m = 1; m < n; m++) {
+				if (n % m) continue;
+				const std::vector<int64_t>& b = phi[m];                            // monic: exact division
+				const int db = (int)b.size() - 1;
+				std::vector<int64_t> q(a.size() - db, 0);
+				for (int k = (int)a.size() - 1; k >= db; k--) {
+					const int64_t c = a[k]; q[k - db] = c;
+					if (c) for (int s = 0; s <= db; s++) a[k - db + s] -= c * b[s];
+				}
+				a = q;
+			}
+			phi[n] = a;
+			const int d = (int)a.size() - 1;
+			if (d < 2 || d > FP_MAXD) continue;
+			FpCyclo e{n, d, {}};
+			for (int k = 0; k <= d; k++) e.c[k] = (int8_t)a[k];
+			t.push_back(e);
+		}
+		return t;
+	}();
+	return tab;
+}
+
+// the n for which g (degree >= 2, coefficients reduced mod p) is c Phi_n(x) mod p, or 0
+static int fp_cyclotomic_index(const Fp& F, const FPol& g)
+{
+	const uint64_t p = F.p, cd = g.c[g.deg];
+	for (const FpCyclo& e : fp_cyclotomics()) {
+		if (e.d != g.deg) continue;
+		bool ok = true;
+		for (int k = 0; k < e.d && ok; k++) {
+			const uint64_t v = e.c[k] == 0 ? 0 : e.c[k] > 0 ? F.mul(cd, (uint64_t)e.c[k]) : p - F.mul(cd, (uint64_t)-e.c[k]);
+			if (g.c[k] != v) ok = false;
+		}
+		if (ok) return e.n;
+	}
+	return 0;
+}
+
+// the distinct roots of g = c Phi_n(x) in F_p, ascending (p >= 2048 prime, so not dividing n <= 30); false if the
+// computation did not check out (then the general routine is used)
+static bool cyclotomic_roots(const Fp& F, const FPol& g, int n, std::vector<uint64_t>& out)
+{
+	const uint64_t p = F.p;
+	out.clear();
+	if ((p - 1) % (uint64_t)n) return true;                          // no element of order n
+	uint64_t ell[4]; int nl = 0;                                      // the primes dividing n
+	for (int m = n, q = 2; m > 1; q++) if (m % q == 0) { ell[nl++] = (uint64_t)q; while (m % q == 0) m /= q; }
+	uint64_t z = 0;
+	for (uint64_t h = 2; h < p && h < 100000 && !z; h++) {
+		const uint64_t v = powm(F, h, (p - 1) / (uint64_t)n);
+		bool prim = true;
+		for (int i = 0; i < nl && prim; i++) if (powm(F, v, (uint64_t)n / ell[i]) == 1) prim = false;
+		if (prim) z = v;
+	}
+	if (!z) return false;
+	uint64_t y = z;
+	for (int k = 1; k < n; k++, y = F.mul(y, z)) {
+		if (std::gcd(k, n) != 1) continue;
+		uint64_t v = 0;
+		for (int s = g.deg; s >= 0; s--) v = F.add(F.mul(v, y), g.c[s]);
+		if (v) { out.clear(); return false; }
+		out.push_back(y);
+	}
+	std::sort(out.begin(), out.end());
+	if ((int)out.size() != g.deg || std::adjacent_find(out.begin(), out.end()) != out.end()) { out.clear(); return false; }
+	return true;
+}
+
 // distinct roots in F_p of the polynomial with coefficients f[0..d] (reduced mod p), ascending; false if it is 0 mod p.
-// A binomial mod p (only f[0] and f[d] nonzero) takes binomial_roots() unless general_only (for tests).
+// A binomial mod p (only f[0] and f[d] nonzero) takes binomial_roots(), and c Phi_n(x) mod p cyclotomic_roots(), unless
+// general_only (for tests).
 static bool roots_mod_p(const uint64_t* f, int d, uint64_t p, std::vector<uint64_t>& out, bool general_only = false)
 {
 	out.clear();
@@ -214,6 +302,9 @@ static bool roots_mod_p(const uint64_t* f, int d, uint64_t p, std::vector<uint64
 		bool binomial = true;
 		for (int k = 1; k < g.deg; k++) if (g.c[k]) { binomial = false; break; }
 		if (binomial && binomial_roots(F, g.c[g.deg], g.c[0], g.deg, out)) return true;
+		out.clear();
+		const int n = binomial ? 0 : fp_cyclotomic_index(F, g);
+		if (n && cyclotomic_roots(F, g, n, out)) return true;
 		out.clear();
 	}
 	F.monic(g);
