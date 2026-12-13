@@ -23,8 +23,8 @@ finds the same relations as las.
 ## Build
 
 ```
-make            gpusieve, absort, absplit, ab2keys, gsc2ab and abexpand
-make tools      only absort, absplit, ab2keys, gsc2ab and abexpand (no CUDA needed)
+make            gpusieve, absort, absplit, ab2keys, gsc2ab, abexpand and abhash
+make tools      only absort, absplit, ab2keys, gsc2ab, abexpand and abhash (no CUDA needed)
 ```
 
 | Setting | Meaning |
@@ -120,6 +120,14 @@ xz -dc store.ab.xz | absort -merge -exclude - -o add.ab new1.ab new2.ab ...
 absort stops reading the exclude file after the last new pair, so xz can then end on SIGPIPE (exit status 141); any other
 nonzero status from xz means the store was not read whole, and absort itself stops with an error when the exclude file
 ends in a partial pair.
+
+**Store order.** A run that stops at a relation target reads a store from its start, so the start should hold the pairs
+with the smallest norms. By default absort sorts by (a, b), which for a store with negative a begins at a ≈ −2^32, the
+largest pairs. With `-order shell` it sorts by the size class of max(|a|, b) first (four classes per power of 2), then by
+(a, b), and marks the header (flags bit 4). This is the default for an algebraic store (side 1) without the even
+symmetry; on a Φ15 store it cut a C107's matrix from 19.4M to 1.55M. Even and both stores (a ≥ 0 only) and rational
+stores stay in (a, b) order. `absort -merge` keeps its inputs' order and refuses to mix orders, so new pairs for an older
+(a, b) store must be sorted with `-order ab`; `absort -merge -order shell -o new.ab old.ab` converts a store.
 
 **Survivors of gpusieve up to f764f7a** contain the lattice basis vector (a0, b0) of each special-q without a smoothness
 test (later versions test it like every other point). On a sieved side such as x - m with a large m its value is about

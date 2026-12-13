@@ -1,8 +1,8 @@
 # gpusieve and its tools (see README.txt).
 #
-#   make            gpusieve, absort, absplit, ab2keys, gsc2ab and abexpand
+#   make            gpusieve, absort, absplit, ab2keys, gsc2ab, abexpand and abhash
 #   make gpusieve   only the GPU siever, which needs the CUDA Toolkit (nvcc)
-#   make tools      only absort, absplit, ab2keys, gsc2ab and abexpand, which need no CUDA
+#   make tools      only absort, absplit, ab2keys, gsc2ab, abexpand and abhash, which need no CUDA
 #   make clean
 #
 # Settings, on the command line (make CUDA_ARCH="70 80" NVCC_CCBIN=g++-13):
@@ -61,7 +61,7 @@ endif
 
 .PHONY: all tools clean
 all: gpusieve tools
-tools: absort absplit ab2keys gsc2ab abexpand
+tools: absort absplit ab2keys gsc2ab abexpand abhash
 
 # the glue's object differs with and without BOINC
 GLUE_OBJ = boinc_glue$(if $(filter 1,$(HAVE_BOINC)),_boinc).o
@@ -86,5 +86,8 @@ ab2keys: ab2keys.c
 abexpand: abexpand.cpp absym.h
 	$(CXX) -std=c++17 $(OPT) -o $@ $<
 
+abhash: abhash.c
+	$(CC) $(OPT) -o $@ $<
+
 clean:
-	rm -f gpusieve absort absplit ab2keys gsc2ab abexpand boinc_glue.o boinc_glue_boinc.o
+	rm -f gpusieve absort absplit ab2keys gsc2ab abexpand abhash boinc_glue.o boinc_glue_boinc.o

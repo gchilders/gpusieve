@@ -24,7 +24,7 @@
 // partners' regions (J also depends on the other, dummy side's values, e.g. 2a - b, which have no such symmetry), so a
 // symmetric run finds a slightly different set of orbits than a full one: in tests up to 0.9% of the orbits differ each
 // way, for a net change of -0.2% to +0.02% of the pairs. The store's .ab header records the symmetry in bits 1-2 of its
-// flags word (bit 0 is NFS_factory's "validated") and a scale k > 1 in bits 8-15; .gsc files in bits 8-9 of their logI
+// flags word (bit 0 is NFS_factory's "validated", bit 4 absort's shell order, below) and a scale k > 1 in bits 8-15; .gsc files in bits 8-9 of their logI
 // word and k in bits 16-23, with version 2 (version-2 readers before the scale refuse such a file). absort
 // sorts and deduplicates the canonical forms, and abexpand writes every pair of each orbit (with b < 2^32, each once)
 // for NFS_factory, so a store of one pair per orbit gives the relations of the full store.
@@ -57,6 +57,30 @@ inline bool valid(uint32_t sym)
 const uint32_t FLAG_SHIFT = 1, FLAG_MASK = (3u << FLAG_SHIFT) | SCALE_MASK;   // in the .ab header's flags word
 inline uint32_t from_flags(uint32_t flags) { return ((flags >> FLAG_SHIFT) & KIND_MASK) | (flags & SCALE_MASK); }
 inline uint32_t to_flags(uint32_t sym) { return ((sym & KIND_MASK) << FLAG_SHIFT) | (sym & SCALE_MASK); }
+
+// Store order (absort -order shell; not a symmetry, but kept here with the other .ab header flags). Bit 4 of the flags
+// word set: the pairs are sorted by (shell(a, b), a, b) instead of (a, b), so a store read from its start gives the pairs
+// of smallest max(|a|, b) first; on a skew-1 side those have the smallest norms, which a run that stops at a relation
+// target wants (a reciprocal store in (a, b) order starts with its largest pairs, a ~ -2^32). shell() grows with
+// m = max(|a|, b) in four steps per power of 2: 4 * bitlength(m) plus the two bits after m's leading bit, 0 .. 259.
+// Within a shell the pairs stay in (a, b) order, in long sorted runs that xz's delta filter still compresses well.
+// Readers that do not know the bit can ignore it (NFS_factory checks only bits 1-2); abexpand clears it, since its
+// output is in no order.
+const uint32_t ORDER_SHELL = 1u << 4;
+const uint32_t NSHELL = 260;
+// absort's default order for a new store (user 2026-12-13): shell for an algebraic side (header side 1) without the even
+// symmetry (none or recip), where (a, b) order starts with a ~ -2^32 and the largest norms; (a, b) otherwise: an even or
+// both store holds a >= 0 only and already starts at its small pairs, and a rational side's norm ~ b * 10^k barely
+// depends on a. -order ab|shell overrides it.
+inline bool default_shell(uint32_t side, uint32_t sym) { return side == 1 && !(sym & EVEN); }
+inline uint32_t shell(int64_t a, uint64_t b)
+{
+	uint64_t m = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;   // |a|, also for a = -2^63
+	if (b > m) m = b;
+	if (!m) return 0;
+	const int bl = 64 - __builtin_clzll(m);
+	return 4u * (uint32_t)bl + (bl >= 3 ? (uint32_t)((m >> (bl - 3)) & 3) : 0u);
+}
 // "none", "even", "recip", "both", and "recip:k" / "both:k" for a scale k > 1
 inline const char* name(uint32_t sym)
 {

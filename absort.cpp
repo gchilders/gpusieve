@@ -6,8 +6,22 @@
 //
 // (xz -d or pixz -d return the .ab unchanged.)
 //
-//     absort [-side 0|1] [-sym none|even|recip|both[:k]] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
-//     absort -merge [-side 0|1] [-sym ...] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]
+//     absort [-side 0|1] [-sym none|even|recip|both[:k]] [-order ab|shell] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
+//     absort -merge [-side 0|1] [-sym ...] [-order ab|shell] [-tmp DIR] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]
+//
+// -order shell (user 2026-12-12): the output is sorted by (shell(a, b), a, b) instead of (a, b) (absym.h: shell() grows
+// with max(|a|, b) in quarter steps of a power of 2), and its header has flags bit 4 set. A store read from its start then
+// gives the pairs of smallest max(|a|, b), so the smallest norms on a skew-1 side, first: a reciprocal store in (a, b)
+// order starts with a ~ -2^32, its largest pairs, so a run that stops at a relation target got only its worst relations
+// (Phi15, 2026-12-12: a C107 made a 19.4M matrix). The pairs are sorted by (a, b) as before and then spread over one
+// temporary file per shell (in -tmp DIR; together the size of the output), which are copied to the output in shell
+// order. Default when sorting (user 2026-12-13): shell for an algebraic store (side 1) without the even symmetry (-sym
+// none or recip), (a, b) for the rest (even and both stores hold a >= 0 and already start at their small pairs; a
+// rational side's norm barely depends on a); absym::default_shell(). Stores sorted before 2026-12-12 are all in (a, b)
+// order: to merge new pairs into one, or to exclude one, sort the new pairs with -order ab. With -merge the default is
+// the inputs' own order (a merge never converts unless asked); the inputs and the exclude file must all be in one
+// order; -order shell on (a, b) inputs writes the merge in shell order (this converts a store: absort -merge -order shell
+// -o new.ab old.ab), and shell inputs are merged in shell order (-order ab on them is refused).
 //
 // Inputs: .ab files (recognized by their header) and text files whose lines start with "a,b": NFS_factory's
 // "format: keys", ab2keys output, or relations "a,b:..." (the rest of a line after b is ignored). Lines that do not start
@@ -38,6 +52,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <memory>
 #include <algorithm>
 #include <parallel/algorithm>
 #include <chrono>
@@ -284,6 +299,107 @@ bool read_all(int fd, char* p, size_t len, off_t at)
 	return true;
 }
 
+// -order shell: takes the output's pairs in (a, b) order, one thread only, and puts each in the temporary file of its
+// shell (absym::shell), so every file is in (a, b) order too; finish() copies the files to the output by shell, so the
+// output is in (shell, a, b) order. The files are deleted as soon as they are created (kept open, so nothing is left
+// behind if absort stops), and each is closed, giving back its space, once copied. Disk: the size of the output.
+struct ShellWriter
+{
+	static const size_t BUF = AB_RECORD << 16;   // 768 KB of records per shell in use
+	std::string dir;
+	std::vector<int> fd;
+	std::vector<std::vector<char>> buf;
+	std::vector<size_t> used;
+	std::vector<off_t> size;
+	bool ok = true;
+	unsigned long long pairs = 0;
+
+	explicit ShellWriter(const std::string& d)
+		: dir(d), fd(absym::NSHELL, -1), buf(absym::NSHELL), used(absym::NSHELL, 0), size(absym::NSHELL, 0) {}
+	~ShellWriter()
+	{
+		for (int f : fd)
+		{
+			if (f >= 0)
+			{
+				close(f);
+			}
+		}
+	}
+	void flush(uint32_t s)
+	{
+		if (used[s])
+		{
+			ok = ok && write_all(fd[s], buf[s].data(), used[s], size[s], true);
+			size[s] += (off_t)used[s];
+			used[s] = 0;
+		}
+	}
+	void add(int64_t a, uint32_t b)
+	{
+		const uint32_t s = absym::shell(a, b);
+		if (fd[s] < 0)
+		{
+			if (!ok)
+			{
+				return;
+			}
+			const std::string name = dir + "/absort.shell." + std::to_string(getpid()) + "." + std::to_string(s);
+			fd[s] = open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+			if (fd[s] < 0)
+			{
+				fprintf(stderr, "absort: cannot create the temporary file %s\n", name.c_str());
+				ok = false;
+				return;
+			}
+			unlink(name.c_str());
+			buf[s].resize(BUF);
+		}
+		put_record(&buf[s][used[s]], a, b);
+		used[s] += AB_RECORD;
+		pairs++;
+		if (used[s] == BUF)
+		{
+			flush(s);
+		}
+	}
+	// Copies the shells, in order, to out: from byte at if positioned, else at its current offset.
+	bool finish(int out, bool positioned, off_t at)
+	{
+		std::vector<char> blk(AB_RECORD << 20);
+		for (uint32_t s = 0; s < absym::NSHELL && ok; s++)
+		{
+			if (fd[s] < 0)
+			{
+				continue;
+			}
+			flush(s);
+			for (off_t p = 0; p < size[s] && ok;)
+			{
+				const size_t len = (size_t)std::min<off_t>((off_t)blk.size(), size[s] - p);
+				ok = read_all(fd[s], blk.data(), len, p) && write_all(out, blk.data(), len, at, positioned);
+				p += (off_t)len;
+				at += (off_t)len;
+			}
+			close(fd[s]);
+			fd[s] = -1;
+			std::vector<char>().swap(buf[s]);
+		}
+		return ok;
+	}
+};
+
+// Warns if dir has less than bytes free (the temporary files of -order shell or of a sort in batches).
+void warn_space(const std::string& dir, double bytes, const char* what)
+{
+	struct statvfs vs;
+	if (statvfs(dir.c_str(), &vs) == 0 && (double)vs.f_bavail * (double)vs.f_frsize < bytes)
+	{
+		fprintf(stderr, "absort: warning: %s has only %.1f GB free, and %s needs up to %.1f GB\n", dir.c_str(),
+			(double)vs.f_bavail * (double)vs.f_frsize / 1e9, what, bytes / 1e9);
+	}
+}
+
 // Buckets keys[0, n) by their top bits into sorted[], then sorts and deduplicates each bucket in place.
 void sort_unique(const uint64_t* keys, size_t n, uint64_t* sorted, int threads, Buckets& bk)
 {
@@ -399,6 +515,19 @@ bool write_records(int fd, bool positioned, off_t at, const uint64_t* sorted, co
 	return write_all(fd, buf.data(), m * AB_RECORD, 0, false);
 }
 
+// -order shell: the unique keys of the buckets, in (a, b) order, to the shell writer.
+void add_records(ShellWriter& sw, const uint64_t* sorted, const Buckets& bk)
+{
+	for (size_t b = 0; b < NB; b++)
+	{
+		const uint64_t* s = sorted + bk.start[b];
+		for (size_t i = 0; i < bk.size[b]; i++)
+		{
+			sw.add(key_a(s[i]), key_b(s[i]));
+		}
+	}
+}
+
 // Writes the unique keys of the buckets as 64-bit keys to a temporary file, in parallel.
 bool write_keys(int fd, const uint64_t* sorted, const Buckets& bk)
 {
@@ -491,8 +620,8 @@ bool same_file(const std::string& x, const std::string& y)
 }
 
 // Opens a -merge input (or the -exclude file) and reads its header: false, with a message, if it is not an .ab file of
-// version 1. Its side goes to *s, its symmetry (absym.h) to *sym.
-bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t* sym)
+// version 1. Its side goes to *s, its symmetry (absym.h) to *sym, its order (1: shell, flags bit 4; 0: (a, b)) to *ord.
+bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t* sym, int* ord)
 {
 	if (same_file(m.name, outname))
 	{
@@ -512,6 +641,7 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t
 	uint32_t flags;
 	memcpy(&flags, h + 12, 4);
 	*sym = absym::from_flags(flags);
+	*ord = (flags & absym::ORDER_SHELL) ? 1 : 0;
 	if (version != 1)
 	{
 		fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", m.name.c_str(), version);
@@ -521,16 +651,32 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t
 	return true;
 }
 
-// Merges .ab files that are each sorted by (a, b), as absort writes them, into one, in one pass and with a buffer of 3 MB
-// per input, and removes the duplicates. An input that is not sorted stops the merge with an error. With an exclude file
-// (sorted too, read alongside, e.g. an existing store streamed from xz), the pairs that are in it are left out as well, so
-// the output holds only the pairs the exclude file does not have; it is read only as far as the merged pairs go.
-int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const std::string& outname, const std::string& exname)
+// Merges .ab files that are each sorted, as absort writes them (all in (a, b) order, or all in shell order), into one, in
+// one pass and with a buffer of 3 MB per input, and removes the duplicates. An input that is not sorted stops the merge
+// with an error. With an exclude file (sorted the same way, read alongside, e.g. an existing store streamed from xz), the
+// pairs that are in it are left out as well, so the output holds only the pairs the exclude file does not have; it is
+// read only as far as the merged pairs go. order_opt 1 (-order shell) on (a, b) inputs: the merged pairs go through a
+// ShellWriter (temporary files in tmpdir), so the output is in shell order.
+int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int order_opt, const std::string& outname,
+	const std::string& exname, const std::string& tmpdir)
 {
 	const double t0 = now();
 	const bool side_given = side >= 0;   // -side: the inputs and the exclude file may be of different sides
 	std::vector<MergeInput> in(inputs.size());
-	int in_side = -1, in_sym = -1;
+	int in_side = -1, in_sym = -1, in_ord = -1;
+	auto ord_differs = [&](const std::string& name, int o) {
+		if (in_ord < 0)
+		{
+			in_ord = o;
+		}
+		if (o == in_ord)
+		{
+			return false;
+		}
+		fprintf(stderr, "absort: %s is in %s order, the files before it in %s order (-merge needs one order throughout)\n",
+			name.c_str(), o ? "shell" : "(a, b)", in_ord ? "shell" : "(a, b)");
+		return true;
+	};
 	auto sym_differs = [&](const std::string& name, uint32_t y) {
 		if (in_sym < 0)
 		{
@@ -549,7 +695,8 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 		MergeInput& m = in[k];
 		m.name = inputs[k].name;
 		uint32_t s = 0, y = 0;
-		if (!merge_open(m, outname, &s, &y) || sym_differs(m.name, y))
+		int o = 0;
+		if (!merge_open(m, outname, &s, &y, &o) || sym_differs(m.name, y) || ord_differs(m.name, o))
 		{
 			return 1;
 		}
@@ -567,6 +714,33 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 	{
 		side = in_side;
 	}
+	const bool in_shell = in_ord == 1;
+	if (in_shell && order_opt == 0)
+	{
+		fprintf(stderr, "absort: the inputs are in shell order; -merge -order ab cannot undo it (sort them with absort -order ab)\n");
+		return 1;
+	}
+	// shell order out: the inputs' own, or by a ShellWriter when the inputs are in (a, b) order
+	const bool out_shell = in_shell || order_opt == 1;
+	std::unique_ptr<ShellWriter> sw;
+	if (out_shell && !in_shell)
+	{
+		sw.reset(new ShellWriter(tmpdir));
+		unsigned long long in_bytes = 0;
+		for (const Input& i : inputs)
+		{
+			struct stat st;
+			if (i.name != "-" && stat(i.name.c_str(), &st) == 0)
+			{
+				in_bytes += (unsigned long long)st.st_size;
+			}
+		}
+		if (in_bytes)
+		{
+			warn_space(tmpdir, (double)in_bytes, "-order shell");
+		}
+		fprintf(stderr, "absort: merging (a, b)-ordered inputs into shell order, through temporary files in %s\n", tmpdir.c_str());
+	}
 	MergeInput ex;
 	bool have_ex = false;
 	unsigned long long excluded = 0;
@@ -574,7 +748,8 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 	{
 		ex.name = exname;
 		uint32_t s = 0, y = 0;
-		if (!merge_open(ex, outname, &s, &y) || sym_differs(ex.name, y))
+		int o = 0;
+		if (!merge_open(ex, outname, &s, &y, &o) || sym_differs(ex.name, y) || ord_differs(ex.name, o))
 		{
 			return 1;
 		}
@@ -608,21 +783,24 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 	struct stat out_st;
 	const bool out_file = out != stdout && fstat(fileno(out), &out_st) == 0 && S_ISREG(out_st.st_mode);
 	char header[AB_HEADER];
-	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags((uint32_t)std::max(in_sym, 0)) };
+	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags((uint32_t)std::max(in_sym, 0)) | (out_shell ? absym::ORDER_SHELL : 0) };
 	memcpy(header, "NFAB", 4);
 	memcpy(header + 4, hv, 12);
 	bool ok = fwrite(header, 1, AB_HEADER, out) == AB_HEADER;
 
-	// A binary heap of the inputs by their current pair, kept in the heap as (a with its sign bit flipped, b), whose unsigned
-	// order is the order of (a, b). The smallest is written (unless it equals the pair written last), replaced by the next
-	// pair of its input, and sifted down.
+	// A binary heap of the inputs by their current pair, kept in the heap as (shell, a with its sign bit flipped, b), whose
+	// unsigned order is the inputs' order: the shell is 0 for (a, b) inputs, absym::shell(a, b) for shell inputs. The
+	// smallest is written (unless it equals the pair written last), replaced by the next pair of its input, and sifted down.
 	struct Node
 	{
+		uint32_t sh;
 		uint64_t hi;
 		uint32_t lo, input;
-		bool operator<(const Node& o) const { return hi != o.hi ? hi < o.hi : lo < o.lo; }
+		bool operator<(const Node& o) const { return sh != o.sh ? sh < o.sh : hi != o.hi ? hi < o.hi : lo < o.lo; }
 	};
-	auto node = [&](uint32_t k) { return Node{ (uint64_t)in[k].a ^ (1ull << 63), in[k].b, k }; };
+	auto mk = [&](int64_t a, uint32_t b, uint32_t k) { return Node{ in_shell ? absym::shell(a, b) : 0u, (uint64_t)a ^ (1ull << 63), b, k }; };
+	auto node = [&](uint32_t k) { return mk(in[k].a, in[k].b, k); };
+	const char* order_name = in_shell ? "(shell, a, b)" : "(a, b)";
 	std::vector<Node> heap;
 	for (uint32_t k = 0; k < (uint32_t)in.size(); k++)
 	{
@@ -663,7 +841,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 	size_t used = 0;
 	unsigned long long written = 0;
 	bool have_last = false;
-	Node last{ 0, 0, 0 };
+	Node last{ 0, 0, 0, 0 };
 	auto fail = [&](void)
 	{
 		if (out != stdout)
@@ -679,7 +857,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 	while (!heap.empty() && ok)
 	{
 		const Node top = heap[0];
-		bool skip = have_last && top.hi == last.hi && top.lo == last.lo;
+		bool skip = have_last && top.sh == last.sh && top.hi == last.hi && top.lo == last.lo;
 		if (!skip && !have_ex && !exname.empty() && !ex_ended_early)
 		{
 			// The exclude file had no pairs, or ended before this one: it and every later input pair go out unchecked.
@@ -690,7 +868,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 		if (!skip && have_ex)
 		{
 			// Bring the exclude file up to the pair: it is left out if the exclude file has it.
-			Node e{ (uint64_t)ex.a ^ (1ull << 63), ex.b, 0 };
+			Node e = mk(ex.a, ex.b, 0);
 			while (e < top)
 			{
 				if (!merge_read(ex))
@@ -701,11 +879,11 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 					ex_end_b = top.lo;
 					break;
 				}
-				const Node f{ (uint64_t)ex.a ^ (1ull << 63), ex.b, 0 };
+				const Node f = mk(ex.a, ex.b, 0);
 				if (f < e)
 				{
-					fprintf(stderr, "absort: the exclude file %s is not sorted by (a, b) (pair %llu); sort it with absort first\n",
-						ex.name.c_str(), ex.pairs);
+					fprintf(stderr, "absort: the exclude file %s is not sorted by %s (pair %llu); sort it with absort first\n",
+						ex.name.c_str(), order_name, ex.pairs);
 					return fail();
 				}
 				e = f;
@@ -720,13 +898,20 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 		}
 		if (!skip)
 		{
-			if (used == obuf.size())
+			if (sw)
 			{
-				ok = fwrite(obuf.data(), 1, used, out) == used;
-				used = 0;
+				sw->add((int64_t)(top.hi ^ (1ull << 63)), top.lo);
 			}
-			put_record(&obuf[used], (int64_t)(top.hi ^ (1ull << 63)), top.lo);
-			used += AB_RECORD;
+			else
+			{
+				if (used == obuf.size())
+				{
+					ok = fwrite(obuf.data(), 1, used, out) == used;
+					used = 0;
+				}
+				put_record(&obuf[used], (int64_t)(top.hi ^ (1ull << 63)), top.lo);
+				used += AB_RECORD;
+			}
 			written++;
 			last = top;
 			have_last = true;
@@ -737,8 +922,8 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 			heap[0] = node(top.input);
 			if (heap[0] < top)
 			{
-				fprintf(stderr, "absort: %s is not sorted by (a, b) (pair %llu: %lld,%u after %lld,%u); sort it with absort first\n",
-					m.name.c_str(), m.pairs, (long long)m.a, m.b, (long long)(top.hi ^ (1ull << 63)), top.lo);
+				fprintf(stderr, "absort: %s is not sorted by %s (pair %llu: %lld,%u after %lld,%u); sort it with absort first\n",
+					m.name.c_str(), order_name, m.pairs, (long long)m.a, m.b, (long long)(top.hi ^ (1ull << 63)), top.lo);
 				return fail();
 			}
 		}
@@ -778,6 +963,11 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 		}
 	}
 	ok = ok && fwrite(obuf.data(), 1, used, out) == used;
+	if (sw)
+	{
+		// the header is in the FILE buffer: flush it, then the shells go to the file descriptor after it
+		ok = ok && fflush(out) == 0 && sw->finish(fileno(out), false, 0) && sw->ok;
+	}
 	if (out != stdout)
 	{
 		ok = fclose(out) == 0 && ok;
@@ -837,14 +1027,16 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, const 
 
 int usage()
 {
-	fprintf(stderr, "usage: absort [-side 0|1] [-sym none|even|recip|both[:k]] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
-		"       absort -merge [-side 0|1] [-sym ...] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
+	fprintf(stderr, "usage: absort [-side 0|1] [-sym none|even|recip|both[:k]] [-order ab|shell] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
+		"       absort -merge [-side 0|1] [-sym ...] [-order ab|shell] [-tmp DIR] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
 		"  sorts the pairs of .ab and text (\"a,b\" lines) files by (a, b), removes duplicates, writes one .ab file;\n"
 		"  uses at most 90%% of the available memory (or -mem GB), and temporary files in DIR if it needs more.\n"
 		"  -merge: merges .ab files that are already sorted (absort output) in one pass, with little memory\n"
 		"  -exclude: with -merge, leaves out the pairs that are in this sorted .ab file too (\"-\": standard input),\n"
 		"     so the output is only what the inputs add to it\n"
-		"  -sym: a symmetric store (one pair per orbit, see absym.h); default: the symmetry in the .ab inputs' headers\n");
+		"  -sym: a symmetric store (one pair per orbit, see absym.h); default: the symmetry in the .ab inputs' headers\n"
+		"  -order shell: the output in (shell(a, b), a, b) order, smallest max(|a|, b) first (header flags bit 4), through\n"
+		"     temporary files in DIR the size of the output; with -merge, converts (a, b)-ordered inputs. Default: (a, b)\n");
 	return 1;
 }
 
@@ -852,7 +1044,7 @@ int usage()
 
 int main(int argc, char** argv)
 {
-	int side = -1, sym_opt = -1, threads = omp_get_max_threads();
+	int side = -1, sym_opt = -1, order_opt = -1, threads = omp_get_max_threads();
 	double mem_gb = 0;
 	bool merge = false;
 	std::string outname, tmpdir, exname;
@@ -876,6 +1068,22 @@ int main(int argc, char** argv)
 		{
 			sym_opt = absym::parse_name(argv[++i]);
 			if (sym_opt < 0)
+			{
+				return usage();
+			}
+		}
+		else if (s == "-order" && i + 1 < argc)
+		{
+			const std::string o = argv[++i];
+			if (o == "ab")
+			{
+				order_opt = 0;
+			}
+			else if (o == "shell")
+			{
+				order_opt = 1;
+			}
+			else
 			{
 				return usage();
 			}
@@ -929,6 +1137,10 @@ int main(int argc, char** argv)
 		fprintf(stderr, "absort: -exclude goes with -merge\n");
 		return 1;
 	}
+	if (tmpdir.empty())
+	{
+		tmpdir = outname == "-" ? "." : folder_of(outname);
+	}
 	if (merge)
 	{
 		int stdin_uses = exname == "-";
@@ -941,14 +1153,10 @@ int main(int argc, char** argv)
 			fprintf(stderr, "absort: only one input can be standard input\n");
 			return 1;
 		}
-		return merge_sorted(inputs, side, sym_opt, outname, exname);
+		return merge_sorted(inputs, side, sym_opt, order_opt, outname, exname, tmpdir);
 	}
 	omp_set_num_threads(threads);
 	const bool to_stdout = outname == "-";
-	if (tmpdir.empty())
-	{
-		tmpdir = to_stdout ? "." : folder_of(outname);
-	}
 	double t0 = now();
 
 	// Memory: the two key arrays get what the limit leaves after the per-thread buffers and histograms.
@@ -1069,6 +1277,13 @@ int main(int argc, char** argv)
 	{
 		fprintf(stderr, "absort: symmetric store (%s): pairs in canonical form, one per orbit\n", absym::name(g_sym));
 	}
+	// The output order: -order if given, else by the side and symmetry now known (absym::default_shell: shell for an
+	// algebraic store without the even symmetry).
+	const bool shell_out = order_opt >= 0 ? order_opt == 1 : absym::default_shell((uint32_t)side, g_sym);
+	if (shell_out && order_opt < 0)
+	{
+		fprintf(stderr, "absort: algebraic store without even symmetry: writing it in shell order (-order ab for (a, b))\n");
+	}
 
 	// Bounds of the chunks (lines or records), and batches of chunks that fit into memory.
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1113,6 +1328,13 @@ int main(int argc, char** argv)
 			fprintf(stderr, "absort: warning: %s has only %.1f GB free\n", tmpdir.c_str(),
 				(double)vs.f_bavail * (double)vs.f_frsize / 1e9);
 		}
+	}
+
+	if (shell_out)
+	{
+		fprintf(stderr, "absort: -order shell: the output goes through temporary files (up to %.1f GB) in %s\n",
+			(double)AB_RECORD * (double)bound / 1e9, tmpdir.c_str());
+		warn_space(tmpdir, (double)AB_RECORD * (double)bound + (external ? 8.0 * (double)bound : 0.0), "-order shell");
 	}
 
 	uint64_t* keys = (uint64_t*)malloc(std::max<size_t>(maxb, 1) * sizeof(uint64_t));
@@ -1232,7 +1454,8 @@ int main(int argc, char** argv)
 	}
 	double t3 = now();
 
-	// Write: header, pairs with a < -2^31, the keys in order, pairs with a >= 2^31.
+	// Write: header, pairs with a < -2^31, the keys in order, pairs with a >= 2^31. With -order shell these go, in this
+	// (a, b) order, to the shell writer, which copies them to the output after the header by shell at the end.
 	int fd = to_stdout ? 1 : open(outname.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	struct stat ost;
 	if (fd < 0 || fstat(fd, &ost) != 0)
@@ -1242,14 +1465,23 @@ int main(int argc, char** argv)
 	}
 	const bool positioned = S_ISREG(ost.st_mode);
 	char header[AB_HEADER];
-	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags(g_sym) };
+	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags(g_sym) | (shell_out ? absym::ORDER_SHELL : 0) };
 	memcpy(header, "NFAB", 4);
 	memcpy(header + 4, hv, 12);
 	bool ok = write_all(fd, header, AB_HEADER, 0, positioned);
 	off_t at = (off_t)AB_HEADER;
 	std::vector<char> wbuf;
+	std::unique_ptr<ShellWriter> sw(shell_out ? new ShellWriter(tmpdir) : nullptr);
 	auto write_wide = [&](size_t from, size_t to)
 	{
+		if (sw)
+		{
+			for (size_t i = from; i < to; i++)
+			{
+				sw->add(wide[i].a, wide[i].b);
+			}
+			return;
+		}
 		wbuf.resize((to - from) * AB_RECORD);
 		for (size_t i = from; i < to; i++)
 		{
@@ -1263,7 +1495,14 @@ int main(int argc, char** argv)
 	size_t unique_keys = 0;
 	if (!external)
 	{
-		ok = ok && write_records(fd, positioned, keys_at, sorted, bk);
+		if (sw)
+		{
+			add_records(*sw, sorted, bk);
+		}
+		else
+		{
+			ok = ok && write_records(fd, positioned, keys_at, sorted, bk);
+		}
 		unique_keys = bk.unique;
 	}
 	else
@@ -1354,7 +1593,14 @@ int main(int argc, char** argv)
 					(off_t)(k * sizeof(uint64_t))) && rok;
 			}
 			sort_unique(keys, m, sorted, threads, bk);
-			ok = ok && write_records(fd, positioned, at, sorted, bk);
+			if (sw)
+			{
+				add_records(*sw, sorted, bk);
+			}
+			else
+			{
+				ok = ok && write_records(fd, positioned, at, sorted, bk);
+			}
 			at += (off_t)(bk.unique * AB_RECORD);
 			unique_keys += bk.unique;
 			remaining -= m;
@@ -1392,6 +1638,18 @@ int main(int argc, char** argv)
 	}
 	at = keys_at + (off_t)(unique_keys * AB_RECORD);
 	write_wide(wide_low, wide.size());
+	if (sw)
+	{
+		const double tw = now();
+		ok = ok && sw->finish(fd, positioned, (off_t)AB_HEADER) && sw->ok;
+		if (sw->pairs != unique_keys + wide.size())
+		{
+			fprintf(stderr, "absort: -order shell: %llu pairs went through the shell files, %zu expected\n", sw->pairs,
+				unique_keys + wide.size());
+			ok = false;
+		}
+		fprintf(stderr, "absort: -order shell: copied the shells to the output in %.1f s\n", now() - tw);
+	}
 	if (!to_stdout && close(fd) != 0)
 	{
 		ok = false;
