@@ -129,6 +129,32 @@ symmetry; on a Φ15 store it cut a C107's matrix from 19.4M to 1.55M. Even and b
 stores stay in (a, b) order. `absort -merge` keeps its inputs' order and refuses to mix orders, so new pairs for an older
 (a, b) store must be sorted with `-order ab`; `absort -merge -order shell -o new.ab old.ab` converts a store.
 
+**Split stores.** `-order shell` stages the whole output in temporary files, which a merge of several terabytes of
+stores cannot afford. `-split DIR` (instead of `-o`) writes the shell-ordered store as compressed files per shell with
+no temporary files the size of the output:
+
+```
+xz -dc s1.ab.xz > f1 &  xz -dc s2.ab.xz > f2 &  ...        (FIFOs, or any sorted .ab files)
+absort -merge -split DIR -threads 40 -tmp /scratch f1 f2 ...
+```
+
+Each shell's pairs go to plain parts of `-part` pairs (default 100M, 1.2 GB) in `-tmp` (default DIR), and `-threads`
+compressors (`-compress`, default xz with the store options) turn each finished part into `DIR/shell_NNN_pKKKK.xz`
+and delete the plain one, so DIR holds the compressed result and at most about twice `-threads` plain parts wait in
+`-tmp`. The compressors work on finished parts rather than one per live shell because in (a, b) order most pairs of a
+large store fall into one or two shells at a time. `DIR/header.ab.xz` is the 16-byte header, so
+
+```
+cat DIR/header.ab.xz DIR/shell_*.xz > store.ab.xz
+```
+
+is the whole store (xz decompresses concatenated streams as one), and the header plus any run of consecutive files is
+a valid store of its first pairs: the chunks of a store that is read from its start. `DIR/shells.txt` lists every file
+with its pairs and bytes, every shell with its pairs and the abhash fingerprint of them (so `cat header.ab.xz
+shell_012_*.xz | xz -dc | abhash` checks a shell's files), and a total line. A shell is finished as soon as the merged
+pairs have passed it, so a run that stops keeps its finished shells: run the same command into the same DIR again and
+it skips them. `-compress none` keeps the parts plain (`.pairs`), and `-part 0` then writes one file per shell.
+
 **Survivors of gpusieve up to f764f7a** contain the lattice basis vector (a0, b0) of each special-q without a smoothness
 test (later versions test it like every other point). On a sieved side such as x - m with a large m its value is about
 m·b0, almost never smooth. Such a pair is small, so for a deg-4 SNFS number it is smooth on the algebraic side: every

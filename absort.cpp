@@ -8,6 +8,15 @@
 //
 //     absort [-side 0|1] [-sym none|even|recip|both[:k]] [-order ab|shell] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]
 //     absort -merge [-side 0|1] [-sym ...] [-order ab|shell] [-tmp DIR] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]
+//     absort [-merge] ... -split DIR [-part N] [-compress CMD|none] [-threads N] [-tmp DIR] in1 [in2 ...]   (instead of -o)
+//
+// -split DIR (user 2026-12-27): the shell-ordered output as compressed part files per shell in DIR, with no temporary
+// files the size of the output (SplitWriter below): a merge of stores too big to hold unpacked anywhere. The pairs still
+// go to the shell writer in (a, b) order; each shell's pairs are written to plain parts of -part pairs, which -threads
+// compressors turn into shell_NNN_pKKKK.xz as they complete, so the disk holds the compressed result and a few plain
+// parts. cat header.ab.xz shell_*.xz (name order) is the store as one .ab.xz, and the header plus any run of
+// consecutive files is a store of its first pairs. DIR/shells.txt lists every file and shell with its pairs and the
+// abhash fingerprint of its pairs; a rerun into DIR skips the shells it lists and redoes the rest.
 //
 // -order shell (user 2026-12-12): the output is sorted by (shell(a, b), a, b) instead of (a, b) (absym.h: shell() grows
 // with max(|a|, b) in quarter steps of a power of 2), and its header has flags bit 4 set. A store read from its start then
@@ -63,6 +72,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <dirent.h>
+#include <signal.h>
+#include <spawn.h>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <cerrno>
+extern char** environ;
 #include "absym.h"
 
 namespace {
@@ -389,6 +409,565 @@ struct ShellWriter
 	}
 };
 
+// splitmix64's finalizer on (a, b), as abhash.c computes it: the sum and xor over a set of pairs are an order-independent
+// fingerprint, so a split store can be checked file by file with abhash against what absort wrote, without a copy.
+inline uint64_t pair_hash(int64_t a, uint32_t b)
+{
+	auto mix = [](uint64_t x)
+	{
+		x += 0x9E3779B97F4A7C15ull;
+		x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+		x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+		return x ^ (x >> 31);
+	};
+	return mix(mix((uint64_t)a) ^ (uint64_t)b);
+}
+
+// -split DIR (user 2026-12-27): the shell-ordered output as compressed files per shell instead of one .ab through
+// temporary files the size of the output. Takes the pairs in (a, b) order like ShellWriter, but writes each shell's
+// pairs to plain part files of -part N pairs (default 100M, 1.2 GB), and a pool of -threads compressors (the -compress
+// command, default xz with the store options) turns each finished part into DIR/shell_NNN_pKKKK.xz and deletes the
+// plain part, so the disk holds the compressed result plus at most ~2 * threads plain parts in flight: a 10 TB store
+// needs its ~3 TB of xz and ~100 GB of scratch (-tmp DIR for the plain parts, e.g. a local disk; default: DIR).
+// The compressors run on part files, not on live pipes, because in (a, b) order most pairs of a large store fall into
+// one or two shells at a time (for |a| above b's range every pair is in shell(|a|)): one compressor per shell would run
+// a single xz thread for most of the stream. DIR gets
+//   header.ab.xz          the 16-byte .ab header (side, flags with the shell bit), one xz stream;
+//   shell_NNN_pKKKK.xz    part K of shell NNN (absym::shell), at most N pairs in (a, b) order, no header;
+//   shells.txt            a manifest: a "file" line per part (pairs, bytes), a "shell" line per shell once all its
+//                         parts are compressed (pairs, sum and xor of pair_hash), then a "total" line.
+// xz decompresses concatenated streams as one, so  cat header.ab.xz shell_*.xz  (in name order) is the whole store
+// as one .ab.xz, and the header plus any run of consecutive files is a valid store of its first pairs (the 500 GB
+// chunks of a store that is read from its start). With -compress none the parts stay plain (.pairs) in DIR, and -part
+// 0 then means one file per shell.
+// A shell is finished as soon as the pairs have passed it: once a pair with a >= U(s) arrives (U(s): the smallest
+// max(|a|, b) beyond shell s), no later pair can be in shell s, since later pairs have a larger a. Its last part is
+// closed then, and its "shell" line is written once that part is compressed, so a run that stops leaves the shells it
+// finished; a rerun into the same DIR reads the manifest, skips the shells it lists (their pairs are only counted) and
+// removes the files of the others before writing them again.
+struct SplitWriter
+{
+	static const size_t BUF = AB_RECORD << 16;   // 768 KB of records per shell in use
+	std::string dir, tmpdir, compress;            // compress: a shell command, standard input to standard output; "" none
+	unsigned long long part = 0;                  // pairs per part file of a shell; 0: one file per shell (-compress none)
+	int workers = 1;                              // compressors at a time
+	std::vector<FILE*> fp;                        // the plain part each shell is writing
+	std::vector<std::vector<char>> buf;
+	std::vector<size_t> used;
+	std::vector<unsigned long long> sh_pairs, part_pairs, sum, xr;
+	std::vector<unsigned> nfile, pending;         // parts made; parts not yet compressed
+	std::vector<char> skip, closed;               // skip: finished by an earlier run; closed: no more pairs to come
+	std::vector<std::string> cur;                 // the part being written (base name, without suffix)
+	std::vector<uint64_t> upper;                  // U(s)
+	uint32_t next_done = 0;                       // every shell below it is finished
+	FILE* manifest = nullptr;                     // written under mu
+	bool ok = true;                               // main thread's view; failed is the workers'
+	std::atomic<bool> failed{ false };
+	unsigned long long pairs = 0, written = 0, skipped = 0;
+	uint32_t shells_written = 0, shells_skipped = 0;
+	// the compressor pool
+	struct Task
+	{
+		uint32_t s;
+		std::string base;
+		unsigned long long pairs;
+	};
+	std::deque<Task> queue;
+	std::vector<std::thread> pool;
+	std::mutex mu;
+	std::condition_variable cv_task, cv_space;
+	bool stop = false;
+	unsigned running = 0;
+
+	SplitWriter(const std::string& d, const std::string& t, const std::string& c, unsigned long long p, int w)
+		: dir(d), tmpdir(t.empty() ? d : t), compress(c), part(p), workers(std::max(w, 1)), fp(absym::NSHELL, nullptr),
+		buf(absym::NSHELL), used(absym::NSHELL, 0), sh_pairs(absym::NSHELL, 0), part_pairs(absym::NSHELL, 0),
+		sum(absym::NSHELL, 0), xr(absym::NSHELL, 0), nfile(absym::NSHELL, 0), pending(absym::NSHELL, 0),
+		skip(absym::NSHELL, 0), closed(absym::NSHELL, 0), cur(absym::NSHELL), upper(absym::NSHELL, UINT64_MAX)
+	{
+		if (compress.empty())
+		{
+			tmpdir = dir;   // plain parts are the output
+		}
+		// U(s): shell s holds m = max(|a|, b) in [L, U), L the smallest m with shell(m) = s. For s = 4 * bl + q with
+		// bl >= 3 the shells of bit length bl split [2^(bl-1), 2^bl) in four; below that one shell per bit length.
+		for (uint32_t s = 0; s < absym::NSHELL; s++)
+		{
+			const uint32_t bl = s / 4, q = s % 4;
+			if (bl == 0 || bl > 63)
+			{
+				upper[s] = bl == 0 ? 1 : UINT64_MAX;   // shell 0 holds only m = 0; beyond 2^63 no a reaches
+			}
+			else if (bl < 3)
+			{
+				upper[s] = q == 0 ? (uint64_t)1 << bl : (uint64_t)1 << (bl - 1);   // q > 0 does not occur: empty
+			}
+			else
+			{
+				upper[s] = ((uint64_t)1 << (bl - 1)) + (uint64_t)(q + 1) * ((uint64_t)1 << (bl - 3));
+			}
+		}
+	}
+	~SplitWriter()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			stop = true;
+		}
+		cv_task.notify_all();
+		for (std::thread& t : pool)
+		{
+			t.join();
+		}
+		for (uint32_t s = 0; s < absym::NSHELL; s++)
+		{
+			if (fp[s])
+			{
+				fclose(fp[s]);
+			}
+		}
+		if (manifest)
+		{
+			fclose(manifest);
+		}
+	}
+	std::string base_name(uint32_t s, unsigned k) const
+	{
+		char n[64];
+		if (part)
+		{
+			snprintf(n, sizeof n, "shell_%03u_p%04u", s, k);
+		}
+		else
+		{
+			snprintf(n, sizeof n, "shell_%03u", s);
+		}
+		return n;
+	}
+	// Runs  sh -c cmd  with standard input from in (if not empty) and standard output to out, through posix_spawn (no
+	// fork of a process that may map hundreds of GB). True if it exited with 0.
+	static bool run_cmd(const std::string& cmd, const std::string& in, const std::string& out)
+	{
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		if (!in.empty())
+		{
+			posix_spawn_file_actions_addopen(&fa, 0, in.c_str(), O_RDONLY, 0);
+		}
+		posix_spawn_file_actions_addopen(&fa, 1, out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		const char* argv[] = { "sh", "-c", cmd.c_str(), nullptr };
+		pid_t pid;
+		const int rc = posix_spawn(&pid, "/bin/sh", &fa, nullptr, (char* const*)argv, environ);
+		posix_spawn_file_actions_destroy(&fa);
+		if (rc != 0)
+		{
+			return false;
+		}
+		int st;
+		while (waitpid(pid, &st, 0) < 0)
+		{
+			if (errno != EINTR)
+			{
+				return false;
+			}
+		}
+		return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	}
+	// Compresses plain (a complete part in tmpdir) into dir/base.xz, deletes plain. False with a message on failure.
+	bool compress_part(const std::string& base, long long* bytes)
+	{
+		const std::string plain = tmpdir + "/" + base + ".pairs", out = dir + "/" + base + ".xz";
+		struct stat st;
+		if (!run_cmd(compress, plain, out + ".tmp") || stat((out + ".tmp").c_str(), &st) != 0 || rename((out + ".tmp").c_str(), out.c_str()) != 0)
+		{
+			fprintf(stderr, "absort: -split: compressing %s into %s failed\n", plain.c_str(), out.c_str());
+			unlink((out + ".tmp").c_str());
+			return false;
+		}
+		*bytes = (long long)st.st_size;
+		unlink(plain.c_str());
+		return true;
+	}
+	// The "shell" line of s, once it is closed and every part is compressed. Call with mu held.
+	void shell_line(uint32_t s)
+	{
+		fprintf(manifest, "shell %u pairs %llu sum %016llx xor %016llx files %u\n", s, sh_pairs[s], sum[s], xr[s], nfile[s]);
+		if (fflush(manifest) != 0)
+		{
+			failed = true;
+		}
+		shells_written++;
+	}
+	void worker()
+	{
+		std::unique_lock<std::mutex> lk(mu);
+		for (;;)
+		{
+			cv_task.wait(lk, [&] { return stop || !queue.empty(); });
+			if (queue.empty())
+			{
+				return;   // stop, and nothing left
+			}
+			const Task t = queue.front();
+			queue.pop_front();
+			if (failed)
+			{
+				cv_space.notify_all();   // after a failure the queue is only drained
+				continue;
+			}
+			running++;
+			cv_space.notify_all();
+			lk.unlock();
+			long long bytes = 0;
+			const bool good = compress_part(t.base, &bytes);
+			lk.lock();
+			running--;
+			if (!good)
+			{
+				failed = true;
+			}
+			else
+			{
+				fprintf(manifest, "file %s.xz shell %u pairs %llu bytes %lld\n", t.base.c_str(), t.s, t.pairs, bytes);
+				if (--pending[t.s] == 0 && closed[t.s])
+				{
+					shell_line(t.s);
+				}
+			}
+			cv_space.notify_all();
+		}
+	}
+	// Reads the manifest of an earlier run (if any) for the shells it finished, removes the files of the others and
+	// every .tmp, writes the header file, opens the manifest for appending and starts the compressors. False, with a
+	// message, on failure.
+	bool init(uint32_t side, uint32_t flags)
+	{
+		signal(SIGPIPE, SIG_IGN);
+		if (dir.find('\'') != std::string::npos || tmpdir.find('\'') != std::string::npos)
+		{
+			fprintf(stderr, "absort: -split: the folder names must not contain a quote\n");
+			return false;
+		}
+		for (const std::string& d : { dir, tmpdir })
+		{
+			struct stat st;
+			if (stat(d.c_str(), &st) != 0)
+			{
+				if (mkdir(d.c_str(), 0755) != 0)
+				{
+					fprintf(stderr, "absort: -split: cannot create the folder %s\n", d.c_str());
+					return false;
+				}
+			}
+			else if (!S_ISDIR(st.st_mode))
+			{
+				fprintf(stderr, "absort: -split: %s is not a folder\n", d.c_str());
+				return false;
+			}
+		}
+		const std::string mname = dir + "/shells.txt";
+		FILE* m = fopen(mname.c_str(), "r");
+		bool complete = false;
+		if (m)
+		{
+			std::vector<std::string> lines;
+			char line[512];
+			while (fgets(line, sizeof line, m))
+			{
+				unsigned s;
+				unsigned long long p, hs, hx;
+				lines.push_back(line);
+				if (sscanf(line, "shell %u pairs %llu sum %llx xor %llx", &s, &p, &hs, &hx) == 4 && s < absym::NSHELL)
+				{
+					skip[s] = 1;
+					sh_pairs[s] = p;
+					sum[s] = hs;
+					xr[s] = hx;
+					shells_skipped++;
+				}
+				else if (strncmp(line, "total ", 6) == 0)
+				{
+					complete = true;
+				}
+			}
+			fclose(m);
+			// Rewrite it with only the finished shells: the "file" lines of the parts an unfinished shell had
+			// completed (its files are removed below and written again) and any "total" line go.
+			FILE* w = fopen((mname + ".tmp").c_str(), "w");
+			bool wok = w != nullptr;
+			for (const std::string& l : lines)
+			{
+				unsigned s = absym::NSHELL;
+				bool keep = l[0] == '#';
+				if (sscanf(l.c_str(), "shell %u", &s) == 1 || sscanf(l.c_str(), "file %*s shell %u", &s) == 1)
+				{
+					keep = s < absym::NSHELL && skip[s];
+				}
+				if (keep && wok)
+				{
+					wok = fputs(l.c_str(), w) >= 0;
+				}
+			}
+			wok = wok && fclose(w) == 0 && rename((mname + ".tmp").c_str(), mname.c_str()) == 0;
+			if (!wok)
+			{
+				fprintf(stderr, "absort: -split: cannot rewrite %s\n", mname.c_str());
+				return false;
+			}
+			if (complete)
+			{
+				fprintf(stderr, "absort: -split: %s already holds a complete run (a \"total\" line); every shell it lists is "
+					"skipped\n", mname.c_str());
+			}
+			else if (shells_skipped)
+			{
+				fprintf(stderr, "absort: -split: %s lists %u finished shells, which are skipped (their pairs are counted "
+					"only)\n", mname.c_str(), shells_skipped);
+			}
+		}
+		// Files of shells not finished (a stopped run, or a complete one being redone): removed, to be written again.
+		// In tmpdir every part is of an unfinished shell (finished ones have no plain parts left).
+		unsigned removed = 0;
+		for (const std::string& d : { dir, tmpdir })
+		{
+			DIR* dp = opendir(d.c_str());
+			if (!dp)
+			{
+				fprintf(stderr, "absort: -split: cannot read the folder %s\n", d.c_str());
+				return false;
+			}
+			// only absort's own names go: header.ab[.xz][.tmp], and shell_NNN... of a shell not finished
+			while (struct dirent* e = readdir(dp))
+			{
+				const std::string n = e->d_name;
+				bool stale = n.compare(0, 9, "header.ab") == 0;
+				if (n.compare(0, 6, "shell_") == 0 && n.size() > 9)
+				{
+					const unsigned s = (unsigned)atoi(n.substr(6, 3).c_str());
+					stale = s >= absym::NSHELL || !skip[s] || (n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0);
+				}
+				if (stale && unlink((d + "/" + n).c_str()) == 0)
+				{
+					removed++;
+				}
+			}
+			closedir(dp);
+			if (d == tmpdir)
+			{
+				break;   // the same folder is not read twice
+			}
+		}
+		if (removed)
+		{
+			fprintf(stderr, "absort: -split: removed %u files of unfinished shells (or temporary)\n", removed);
+		}
+		// The header as a file of its own, so  cat header.ab.xz shell_*.xz  is a whole .ab.xz.
+		char header[AB_HEADER];
+		const uint32_t hv[3] = { 1, side, flags };
+		memcpy(header, "NFAB", 4);
+		memcpy(header + 4, hv, 12);
+		const std::string hplain = dir + "/header.ab", hname = compress.empty() ? hplain : dir + "/header.ab.xz";
+		FILE* h = fopen((hplain + ".tmp").c_str(), "wb");
+		bool hok = h && fwrite(header, 1, AB_HEADER, h) == AB_HEADER && fclose(h) == 0;
+		if (hok && !compress.empty())
+		{
+			hok = run_cmd(compress, hplain + ".tmp", hname + ".tmp") && unlink((hplain + ".tmp").c_str()) == 0;
+		}
+		if (!hok || rename((hname + ".tmp").c_str(), hname.c_str()) != 0)
+		{
+			fprintf(stderr, "absort: -split: cannot write %s%s\n", hname.c_str(), compress.empty() ? "" : " (does the -compress command run?)");
+			return false;
+		}
+		manifest = fopen(mname.c_str(), "a");
+		if (!manifest)
+		{
+			fprintf(stderr, "absort: -split: cannot write %s\n", mname.c_str());
+			return false;
+		}
+		fprintf(manifest, "# absort -split: side %u flags %u, header %s, pairs of shell s in (a, b) order (12 bytes each) in %s\n",
+			side, flags, compress.empty() ? "header.ab" : "header.ab.xz", part ? "parts shell_s_pK" : "one file per shell");
+		fflush(manifest);
+		if (!compress.empty())
+		{
+			for (int i = 0; i < workers; i++)
+			{
+				pool.emplace_back(&SplitWriter::worker, this);
+			}
+		}
+		return true;
+	}
+	void flush(uint32_t s)
+	{
+		if (used[s])
+		{
+			ok = ok && fwrite(buf[s].data(), 1, used[s], fp[s]) == used[s];
+			used[s] = 0;
+		}
+	}
+	// Ends the part shell s is writing: closed, renamed from .tmp, then compressed by the pool (or, plain, its "file"
+	// line written).
+	void close_part(uint32_t s)
+	{
+		flush(s);
+		const std::string plain = tmpdir + "/" + cur[s] + ".pairs";
+		ok = fclose(fp[s]) == 0 && ok;
+		fp[s] = nullptr;
+		struct stat st;
+		if (ok && (stat((plain + ".tmp").c_str(), &st) != 0 || rename((plain + ".tmp").c_str(), plain.c_str()) != 0))
+		{
+			fprintf(stderr, "absort: -split: cannot finish %s\n", plain.c_str());
+			ok = false;
+		}
+		if (ok)
+		{
+			std::unique_lock<std::mutex> lk(mu);
+			if (compress.empty())
+			{
+				fprintf(manifest, "file %s.pairs shell %u pairs %llu bytes %lld\n", cur[s].c_str(), s, part_pairs[s], (long long)st.st_size);
+			}
+			else
+			{
+				// at most ~2 * workers parts in flight: wait while the queue is full
+				cv_space.wait(lk, [&] { return failed || queue.size() < (size_t)workers; });
+				pending[s]++;
+				queue.push_back(Task{ s, cur[s], part_pairs[s] });
+				cv_task.notify_one();
+			}
+		}
+		nfile[s]++;
+		part_pairs[s] = 0;
+	}
+	void add(int64_t a, uint32_t b)
+	{
+		const uint32_t s = absym::shell(a, b);
+		pairs++;
+		if (failed)
+		{
+			ok = false;
+		}
+		if (skip[s])
+		{
+			skipped++;
+		}
+		else if (ok)
+		{
+			if (!fp[s])
+			{
+				if (s < next_done)
+				{
+					fprintf(stderr, "absort: -split: a pair %lld,%u of shell %u after the shell was finished (pairs out of order?)\n",
+						(long long)a, b, s);
+					ok = false;
+					return;
+				}
+				cur[s] = base_name(s, nfile[s]);
+				fp[s] = fopen((tmpdir + "/" + cur[s] + ".pairs.tmp").c_str(), "wb");
+				if (!fp[s])
+				{
+					fprintf(stderr, "absort: -split: cannot create %s/%s.pairs.tmp (too many open files? raise ulimit -n)\n", tmpdir.c_str(), cur[s].c_str());
+					ok = false;
+					return;
+				}
+				setvbuf(fp[s], nullptr, _IOFBF, (size_t)1 << 20);
+				buf[s].resize(BUF);
+			}
+			put_record(&buf[s][used[s]], a, b);
+			used[s] += AB_RECORD;
+			const uint64_t h = pair_hash(a, b);
+			sum[s] += h;
+			xr[s] ^= h;
+			sh_pairs[s]++;
+			part_pairs[s]++;
+			written++;
+			if (used[s] == BUF)
+			{
+				flush(s);
+			}
+			if (part && part_pairs[s] == part)
+			{
+				close_part(s);
+			}
+		}
+		// The shells the pairs have passed: finished now, so a stopped run keeps them.
+		while (next_done < absym::NSHELL && a >= 0 && (uint64_t)a >= upper[next_done])
+		{
+			finish_shell(next_done++);
+		}
+	}
+	void finish_shell(uint32_t s)
+	{
+		if (skip[s] || !sh_pairs[s] || !ok)
+		{
+			return;
+		}
+		if (fp[s])
+		{
+			close_part(s);
+		}
+		std::vector<char>().swap(buf[s]);
+		std::lock_guard<std::mutex> lk(mu);
+		closed[s] = 1;
+		if (pending[s] == 0)
+		{
+			shell_line(s);
+		}
+	}
+	// Finishes the rest, waits for the compressors and writes the total line (pairs, sum and xor over every shell, the
+	// skipped ones from the manifest). False if anything failed.
+	bool finish()
+	{
+		while (next_done < absym::NSHELL)
+		{
+			finish_shell(next_done++);
+		}
+		{
+			std::unique_lock<std::mutex> lk(mu);
+			cv_space.wait(lk, [&] { return failed || (queue.empty() && running == 0); });
+			stop = true;
+		}
+		cv_task.notify_all();
+		for (std::thread& t : pool)
+		{
+			t.join();
+		}
+		pool.clear();
+		if (failed)
+		{
+			ok = false;
+		}
+		if (!ok)
+		{
+			// the parts still open: closed and removed (a rerun removes everything of an unfinished shell anyway)
+			for (uint32_t s = 0; s < absym::NSHELL; s++)
+			{
+				if (fp[s])
+				{
+					fclose(fp[s]);
+					fp[s] = nullptr;
+					unlink((tmpdir + "/" + cur[s] + ".pairs.tmp").c_str());
+				}
+			}
+		}
+		unsigned long long tp = 0, ts = 0, tx = 0;
+		for (uint32_t s = 0; s < absym::NSHELL; s++)
+		{
+			tp += sh_pairs[s];
+			ts += sum[s];
+			tx ^= xr[s];
+		}
+		if (ok)
+		{
+			fprintf(manifest, "total pairs %llu sum %016llx xor %016llx shells %u\n", tp, ts, tx, shells_written + shells_skipped);
+			ok = fclose(manifest) == 0;
+			manifest = nullptr;
+			fprintf(stderr, "absort: -split: %llu pairs in %u shells in %s (%u written now, %u kept from an earlier run); "
+				"abhash of all: pairs %llu sum %016llx xor %016llx\n", tp, shells_written + shells_skipped, dir.c_str(),
+				shells_written, shells_skipped, tp, ts, tx);
+		}
+		return ok;
+	}
+};
+
 // Warns if dir has less than bytes free (the temporary files of -order shell or of a sort in batches).
 void warn_space(const std::string& dir, double bytes, const char* what)
 {
@@ -515,8 +1094,9 @@ bool write_records(int fd, bool positioned, off_t at, const uint64_t* sorted, co
 	return write_all(fd, buf.data(), m * AB_RECORD, 0, false);
 }
 
-// -order shell: the unique keys of the buckets, in (a, b) order, to the shell writer.
-void add_records(ShellWriter& sw, const uint64_t* sorted, const Buckets& bk)
+// -order shell: the unique keys of the buckets, in (a, b) order, to the shell writer (a ShellWriter or a SplitWriter).
+template <class W>
+void add_records(W& sw, const uint64_t* sorted, const Buckets& bk)
 {
 	for (size_t b = 0; b < NB; b++)
 	{
@@ -656,9 +1236,10 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t
 // with an error. With an exclude file (sorted the same way, read alongside, e.g. an existing store streamed from xz), the
 // pairs that are in it are left out as well, so the output holds only the pairs the exclude file does not have; it is
 // read only as far as the merged pairs go. order_opt 1 (-order shell) on (a, b) inputs: the merged pairs go through a
-// ShellWriter (temporary files in tmpdir), so the output is in shell order.
+// ShellWriter (temporary files in tmpdir), so the output is in shell order; or, with split (-split DIR, outname then
+// empty), through a SplitWriter, one compressed file per shell in DIR and no single output.
 int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int order_opt, const std::string& outname,
-	const std::string& exname, const std::string& tmpdir)
+	const std::string& exname, const std::string& tmpdir, SplitWriter* split)
 {
 	const double t0 = now();
 	const bool side_given = side >= 0;   // -side: the inputs and the exclude file may be of different sides
@@ -722,8 +1303,13 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 	}
 	// shell order out: the inputs' own, or by a ShellWriter when the inputs are in (a, b) order
 	const bool out_shell = in_shell || order_opt == 1;
+	if (split && in_shell)
+	{
+		fprintf(stderr, "absort: -split takes inputs in (a, b) order (these are in shell order)\n");
+		return 1;
+	}
 	std::unique_ptr<ShellWriter> sw;
-	if (out_shell && !in_shell)
+	if (out_shell && !in_shell && !split)
 	{
 		sw.reset(new ShellWriter(tmpdir));
 		unsigned long long in_bytes = 0;
@@ -773,20 +1359,36 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 	bool ex_ended_early = false;
 	int64_t ex_end_a = 0;
 	uint32_t ex_end_b = 0;
-	FILE* out = outname == "-" ? stdout : fopen(outname.c_str(), "wb");
-	if (!out)
-	{
-		fprintf(stderr, "absort: cannot create %s\n", outname.c_str());
-		return 1;
-	}
-	// An output that is not a regular file (/dev/null, a pipe) is never removed after an error.
-	struct stat out_st;
-	const bool out_file = out != stdout && fstat(fileno(out), &out_st) == 0 && S_ISREG(out_st.st_mode);
-	char header[AB_HEADER];
 	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags((uint32_t)std::max(in_sym, 0)) | (out_shell ? absym::ORDER_SHELL : 0) };
-	memcpy(header, "NFAB", 4);
-	memcpy(header + 4, hv, 12);
-	bool ok = fwrite(header, 1, AB_HEADER, out) == AB_HEADER;
+	bool ok = true;
+	FILE* out = nullptr;
+	bool out_file = false;
+	if (split)
+	{
+		// no single output: the header file and the shell files go to the split folder
+		if (!split->init(hv[1], hv[2]))
+		{
+			return 1;
+		}
+		fprintf(stderr, "absort: merging (a, b)-ordered inputs into shell order, one %s file per shell in %s\n",
+			split->compress.empty() ? "plain" : "compressed", split->dir.c_str());
+	}
+	else
+	{
+		out = outname == "-" ? stdout : fopen(outname.c_str(), "wb");
+		if (!out)
+		{
+			fprintf(stderr, "absort: cannot create %s\n", outname.c_str());
+			return 1;
+		}
+		// An output that is not a regular file (/dev/null, a pipe) is never removed after an error.
+		struct stat out_st;
+		out_file = out != stdout && fstat(fileno(out), &out_st) == 0 && S_ISREG(out_st.st_mode);
+		char header[AB_HEADER];
+		memcpy(header, "NFAB", 4);
+		memcpy(header + 4, hv, 12);
+		ok = fwrite(header, 1, AB_HEADER, out) == AB_HEADER;
+	}
 
 	// A binary heap of the inputs by their current pair, kept in the heap as (shell, a with its sign bit flipped, b), whose
 	// unsigned order is the inputs' order: the shell is 0 for (a, b) inputs, absym::shell(a, b) for shell inputs. The
@@ -844,7 +1446,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 	Node last{ 0, 0, 0, 0 };
 	auto fail = [&](void)
 	{
-		if (out != stdout)
+		if (out && out != stdout)
 		{
 			fclose(out);
 			if (out_file)
@@ -898,7 +1500,12 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 		}
 		if (!skip)
 		{
-			if (sw)
+			if (split)
+			{
+				split->add((int64_t)(top.hi ^ (1ull << 63)), top.lo);
+				ok = split->ok;
+			}
+			else if (sw)
 			{
 				sw->add((int64_t)(top.hi ^ (1ull << 63)), top.lo);
 			}
@@ -962,23 +1569,37 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 			return fail();
 		}
 	}
-	ok = ok && fwrite(obuf.data(), 1, used, out) == used;
-	if (sw)
+	if (split)
 	{
-		// the header is in the FILE buffer: flush it, then the shells go to the file descriptor after it
-		ok = ok && fflush(out) == 0 && sw->finish(fileno(out), false, 0) && sw->ok;
-	}
-	if (out != stdout)
-	{
-		ok = fclose(out) == 0 && ok;
+		// finish() also cleans up after a failure, so it runs whatever ok says
+		const bool f = split->finish();
+		ok = ok && f;
+		if (ok && split->pairs != written)
+		{
+			fprintf(stderr, "absort: -split: %llu pairs went to the shell files, %llu expected\n", split->pairs, written);
+			ok = false;
+		}
 	}
 	else
 	{
-		ok = fflush(out) == 0 && ok;
+		ok = ok && fwrite(obuf.data(), 1, used, out) == used;
+		if (sw)
+		{
+			// the header is in the FILE buffer: flush it, then the shells go to the file descriptor after it
+			ok = ok && fflush(out) == 0 && sw->finish(fileno(out), false, 0) && sw->ok;
+		}
+		if (out != stdout)
+		{
+			ok = fclose(out) == 0 && ok;
+		}
+		else
+		{
+			ok = fflush(out) == 0 && ok;
+		}
 	}
 	if (!ok)
 	{
-		fprintf(stderr, "absort: writing %s failed\n", outname.c_str());
+		fprintf(stderr, "absort: writing %s failed\n", split ? split->dir.c_str() : outname.c_str());
 		if (out_file)
 		{
 			unlink(outname.c_str());
@@ -1015,12 +1636,12 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 		}
 		fprintf(stderr, "absort: merged %llu pairs of %zu files; %llu duplicates and %llu excluded pairs removed, wrote %llu "
 			"pairs (side %d) to %s in %.1f s\n", total, in.size(), total - written - excluded, excluded, written, side,
-			outname.c_str(), now() - t0);
+			split ? split->dir.c_str() : outname.c_str(), now() - t0);
 	}
 	else
 	{
 		fprintf(stderr, "absort: merged %llu pairs of %zu files; %llu duplicates removed, wrote %llu pairs (side %d) to %s "
-			"in %.1f s\n", total, in.size(), total - written, written, side, outname.c_str(), now() - t0);
+			"in %.1f s\n", total, in.size(), total - written, written, side, split ? split->dir.c_str() : outname.c_str(), now() - t0);
 	}
 	return 0;
 }
@@ -1029,6 +1650,7 @@ int usage()
 {
 	fprintf(stderr, "usage: absort [-side 0|1] [-sym none|even|recip|both[:k]] [-order ab|shell] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in1 [in2 ...]\n"
 		"       absort -merge [-side 0|1] [-sym ...] [-order ab|shell] [-tmp DIR] [-exclude sorted.ab] -o out.ab sorted1.ab [sorted2.ab ...]\n"
+		"       absort [-merge] ... -split DIR [-compress CMD|none] [-part N] in1 [in2 ...]      (instead of -o)\n"
 		"  sorts the pairs of .ab and text (\"a,b\" lines) files by (a, b), removes duplicates, writes one .ab file;\n"
 		"  uses at most 90%% of the available memory (or -mem GB), and temporary files in DIR if it needs more.\n"
 		"  -merge: merges .ab files that are already sorted (absort output) in one pass, with little memory\n"
@@ -1036,7 +1658,11 @@ int usage()
 		"     so the output is only what the inputs add to it\n"
 		"  -sym: a symmetric store (one pair per orbit, see absym.h); default: the symmetry in the .ab inputs' headers\n"
 		"  -order shell: the output in (shell(a, b), a, b) order, smallest max(|a|, b) first (header flags bit 4), through\n"
-		"     temporary files in DIR the size of the output; with -merge, converts (a, b)-ordered inputs. Default: (a, b)\n");
+		"     temporary files in DIR the size of the output; with -merge, converts (a, b)-ordered inputs. Default: (a, b)\n"
+		"  -split DIR: shell order as compressed part files per shell in DIR (header.ab.xz, shell_NNN_pKKKK.xz, shells.txt)\n"
+		"     with no temporary files the size of the output: cat header.ab.xz shell_*.xz is the store. -part N: pairs per\n"
+		"     part (default 100M); -compress: the command each part goes through, -threads at a time (default xz with the\n"
+		"     store options; none: plain parts, and -part 0 is one file per shell); -tmp DIR: where the plain parts wait\n");
 	return 1;
 }
 
@@ -1047,7 +1673,9 @@ int main(int argc, char** argv)
 	int side = -1, sym_opt = -1, order_opt = -1, threads = omp_get_max_threads();
 	double mem_gb = 0;
 	bool merge = false;
-	std::string outname, tmpdir, exname;
+	std::string outname, tmpdir, exname, splitdir;
+	std::string compress = "xz -T1 --block-size=128MiB --delta=dist=12 --lzma2=preset=6,lc=1,lp=2,pb=2";
+	unsigned long long part = 0;
 	std::vector<Input> inputs;
 	for (int i = 1; i < argc; i++)
 	{
@@ -1108,6 +1736,30 @@ int main(int argc, char** argv)
 		{
 			outname = argv[++i];
 		}
+		else if (s == "-split" && i + 1 < argc)
+		{
+			splitdir = argv[++i];
+			while (splitdir.size() > 1 && splitdir.back() == '/')
+			{
+				splitdir.pop_back();
+			}
+		}
+		else if (s == "-compress" && i + 1 < argc)
+		{
+			compress = argv[++i];
+			if (compress == "none")
+			{
+				compress.clear();
+			}
+		}
+		else if (s == "-part" && i + 1 < argc)
+		{
+			part = strtoull(argv[++i], nullptr, 10);
+			if (!part)
+			{
+				return usage();
+			}
+		}
 		else if (s == "-exclude" && i + 1 < argc)
 		{
 			exname = argv[++i];
@@ -1128,8 +1780,13 @@ int main(int argc, char** argv)
 			inputs.push_back(in);
 		}
 	}
-	if (outname.empty() || inputs.empty() || threads < 1)
+	if ((outname.empty() == splitdir.empty()) || inputs.empty() || threads < 1)
 	{
+		if (!outname.empty() && !splitdir.empty())
+		{
+			fprintf(stderr, "absort: -split DIR replaces -o (the shells are the output)\n");
+			return 1;
+		}
 		return usage();
 	}
 	if (!exname.empty() && !merge)
@@ -1137,9 +1794,24 @@ int main(int argc, char** argv)
 		fprintf(stderr, "absort: -exclude goes with -merge\n");
 		return 1;
 	}
+	std::unique_ptr<SplitWriter> split;
+	if (!splitdir.empty())
+	{
+		if (order_opt == 0)
+		{
+			fprintf(stderr, "absort: -split writes shell order (-order ab makes no sense with it)\n");
+			return 1;
+		}
+		order_opt = 1;
+		if (!part && !compress.empty())
+		{
+			part = 100000000;   // 1.2 GB plain parts: enough for xz's 128 MiB blocks, few enough files
+		}
+		split.reset(new SplitWriter(splitdir, tmpdir, compress, part, threads));
+	}
 	if (tmpdir.empty())
 	{
-		tmpdir = outname == "-" ? "." : folder_of(outname);
+		tmpdir = !splitdir.empty() ? splitdir : outname == "-" ? "." : folder_of(outname);
 	}
 	if (merge)
 	{
@@ -1153,7 +1825,7 @@ int main(int argc, char** argv)
 			fprintf(stderr, "absort: only one input can be standard input\n");
 			return 1;
 		}
-		return merge_sorted(inputs, side, sym_opt, order_opt, outname, exname, tmpdir);
+		return merge_sorted(inputs, side, sym_opt, order_opt, outname, exname, tmpdir, split.get());
 	}
 	omp_set_num_threads(threads);
 	const bool to_stdout = outname == "-";
@@ -1330,7 +2002,7 @@ int main(int argc, char** argv)
 		}
 	}
 
-	if (shell_out)
+	if (shell_out && !split)
 	{
 		fprintf(stderr, "absort: -order shell: the output goes through temporary files (up to %.1f GB) in %s\n",
 			(double)AB_RECORD * (double)bound / 1e9, tmpdir.c_str());
@@ -1456,24 +2128,47 @@ int main(int argc, char** argv)
 
 	// Write: header, pairs with a < -2^31, the keys in order, pairs with a >= 2^31. With -order shell these go, in this
 	// (a, b) order, to the shell writer, which copies them to the output after the header by shell at the end.
-	int fd = to_stdout ? 1 : open(outname.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	struct stat ost;
-	if (fd < 0 || fstat(fd, &ost) != 0)
-	{
-		fprintf(stderr, "absort: cannot create %s\n", outname.c_str());
-		return 1;
-	}
-	const bool positioned = S_ISREG(ost.st_mode);
-	char header[AB_HEADER];
+	// With -split there is no single output: the header and the shells go to the split folder (shell_out holds).
 	const uint32_t hv[3] = { 1, (uint32_t)side, absym::to_flags(g_sym) | (shell_out ? absym::ORDER_SHELL : 0) };
-	memcpy(header, "NFAB", 4);
-	memcpy(header + 4, hv, 12);
-	bool ok = write_all(fd, header, AB_HEADER, 0, positioned);
+	int fd = -1;
+	bool positioned = false, ok = true;
+	if (split)
+	{
+		if (!split->init(hv[1], hv[2]))
+		{
+			return 1;
+		}
+		fprintf(stderr, "absort: -split: one %s file per shell in %s\n", split->compress.empty() ? "plain" : "compressed", split->dir.c_str());
+	}
+	else
+	{
+		fd = to_stdout ? 1 : open(outname.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		struct stat ost;
+		if (fd < 0 || fstat(fd, &ost) != 0)
+		{
+			fprintf(stderr, "absort: cannot create %s\n", outname.c_str());
+			return 1;
+		}
+		positioned = S_ISREG(ost.st_mode);
+		char header[AB_HEADER];
+		memcpy(header, "NFAB", 4);
+		memcpy(header + 4, hv, 12);
+		ok = write_all(fd, header, AB_HEADER, 0, positioned);
+	}
 	off_t at = (off_t)AB_HEADER;
 	std::vector<char> wbuf;
-	std::unique_ptr<ShellWriter> sw(shell_out ? new ShellWriter(tmpdir) : nullptr);
+	std::unique_ptr<ShellWriter> sw(shell_out && !split ? new ShellWriter(tmpdir) : nullptr);
 	auto write_wide = [&](size_t from, size_t to)
 	{
+		if (split)
+		{
+			for (size_t i = from; i < to; i++)
+			{
+				split->add(wide[i].a, wide[i].b);
+			}
+			ok = ok && split->ok;
+			return;
+		}
 		if (sw)
 		{
 			for (size_t i = from; i < to; i++)
@@ -1495,7 +2190,12 @@ int main(int argc, char** argv)
 	size_t unique_keys = 0;
 	if (!external)
 	{
-		if (sw)
+		if (split)
+		{
+			add_records(*split, sorted, bk);
+			ok = ok && split->ok;
+		}
+		else if (sw)
 		{
 			add_records(*sw, sorted, bk);
 		}
@@ -1593,7 +2293,12 @@ int main(int argc, char** argv)
 					(off_t)(k * sizeof(uint64_t))) && rok;
 			}
 			sort_unique(keys, m, sorted, threads, bk);
-			if (sw)
+			if (split)
+			{
+				add_records(*split, sorted, bk);
+				ok = ok && split->ok;
+			}
+			else if (sw)
 			{
 				add_records(*sw, sorted, bk);
 			}
@@ -1638,7 +2343,18 @@ int main(int argc, char** argv)
 	}
 	at = keys_at + (off_t)(unique_keys * AB_RECORD);
 	write_wide(wide_low, wide.size());
-	if (sw)
+	if (split)
+	{
+		const bool f = split->finish();   // also cleans up after a failure
+		ok = ok && f;
+		if (ok && split->pairs != unique_keys + wide.size())
+		{
+			fprintf(stderr, "absort: -split: %llu pairs went to the shell files, %zu expected\n", split->pairs,
+				unique_keys + wide.size());
+			ok = false;
+		}
+	}
+	else if (sw)
 	{
 		const double tw = now();
 		ok = ok && sw->finish(fd, positioned, (off_t)AB_HEADER) && sw->ok;
@@ -1650,19 +2366,20 @@ int main(int argc, char** argv)
 		}
 		fprintf(stderr, "absort: -order shell: copied the shells to the output in %.1f s\n", now() - tw);
 	}
-	if (!to_stdout && close(fd) != 0)
+	if (fd >= 0 && !to_stdout && close(fd) != 0)
 	{
 		ok = false;
 	}
+	const char* dest = split ? split->dir.c_str() : outname.c_str();
 	if (!ok)
 	{
-		fprintf(stderr, "absort: writing %s failed\n", outname.c_str());
+		fprintf(stderr, "absort: writing %s failed\n", dest);
 		return 1;
 	}
 	free(keys);
 	free(sorted);
 	const size_t out_pairs = unique_keys + wide.size();
-	fprintf(stderr, "absort: wrote %zu pairs (side %d) to %s in %.1f s; total %.1f s\n", out_pairs, side, outname.c_str(),
+	fprintf(stderr, "absort: wrote %zu pairs (side %d) to %s in %.1f s; total %.1f s\n", out_pairs, side, dest,
 		now() - t3, now() - t0);
 	return 0;
 }
