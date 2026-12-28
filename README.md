@@ -117,6 +117,10 @@ from its `.xz`, alongside the new pairs and leaves out those it holds:
 xz -dc store.ab.xz | absort -merge -exclude - -o add.ab new1.ab new2.ab ...
 ```
 
+Inputs that are pipes (`-` on stdin, or FIFOs made with `mkfifo` and fed by `xz -dc`) are read ahead by a thread each,
+into a 32 MB buffer, so several decoders run at once; without that, merging twelve FIFO inputs ran at the speed of a
+single xz -dc, because the merge waited on one pipe at a time while the kernel's small pipe buffers held the others.
+
 absort stops reading the exclude file after the last new pair, so xz can then end on SIGPIPE (exit status 141); any other
 nonzero status from xz means the store was not read whole, and absort itself stops with an error when the exclude file
 ends in a partial pair.

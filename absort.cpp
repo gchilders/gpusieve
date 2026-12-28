@@ -82,6 +82,7 @@
 #include <condition_variable>
 #include <deque>
 #include <cerrno>
+#include <poll.h>
 extern char** environ;
 #include "absym.h"
 
@@ -1159,11 +1160,130 @@ std::string folder_of(const std::string& path)
 	return s == 0 ? "/" : path.substr(0, s);
 }
 
-// -merge: an input .ab file already sorted by (a, b), read through a buffer of its own.
+// A -merge input that is a pipe (a FIFO fed by xz -dc, or - with xz on stdin), read ahead of the merge by a thread of its
+// own into a ring buffer of PUMP_RING bytes. The merge takes whatever the ring holds, so a pipe never makes it wait for a
+// full buffer while the other pipes' producers sit blocked on the kernel's small pipe buffer (64 KB, and only 8 KB when
+// the user is over the pipe-pages limit, as root in a container often is): with several FIFO inputs, waiting for one
+// decoder at a time serialized the decoders, and the merge ran at the speed of a single xz -dc.
+const size_t PUMP_RING = (size_t)32 << 20;
+
+struct PipePump
+{
+	int fd;
+	std::vector<char> ring;
+	size_t head = 0, tail = 0, count = 0;   // write position, read position, bytes held
+	bool eof = false;                       // the reader stopped: end of the pipe, an error (err), or stop
+	int err = 0;
+	std::atomic<bool> stop{ false };
+	std::mutex mu;
+	std::condition_variable cv_data, cv_space;
+	std::thread th;
+
+	explicit PipePump(int fd_) : fd(fd_), ring(PUMP_RING)
+	{
+		th = std::thread([this] { run(); });
+	}
+
+	// Ends the reader (it checks stop every 200 ms while the pipe is quiet) and waits for it.
+	~PipePump()
+	{
+		stop = true;
+		cv_space.notify_all();
+		if (th.joinable())
+		{
+			th.join();
+		}
+	}
+
+	// The reader: fills the free part of the ring (contiguous up to its end) with what the pipe gives, as it comes.
+	void run()
+	{
+		for (;;)
+		{
+			size_t at, n;
+			{
+				std::unique_lock<std::mutex> lk(mu);
+				cv_space.wait(lk, [&] { return stop || count < ring.size(); });
+				if (stop)
+				{
+					break;
+				}
+				at = head;
+				n = std::min(ring.size() - count, ring.size() - head);
+			}
+			struct pollfd pf = { fd, POLLIN, 0 };
+			const int pr = poll(&pf, 1, 200);
+			if (pr == 0)
+			{
+				continue;   // nothing yet: back to the stop check
+			}
+			if (pr < 0)
+			{
+				if (errno == EINTR)
+				{
+					continue;
+				}
+				err = errno;
+				break;
+			}
+			const ssize_t r = read(fd, ring.data() + at, n);
+			if (r < 0)
+			{
+				if (errno == EINTR)
+				{
+					continue;
+				}
+				err = errno;
+				break;
+			}
+			if (r == 0)
+			{
+				break;   // the writer closed the pipe
+			}
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				head = (head + (size_t)r) % ring.size();
+				count += (size_t)r;
+			}
+			cv_data.notify_one();
+		}
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			eof = true;
+		}
+		cv_data.notify_all();
+	}
+
+	// Up to n bytes into dst, as soon as the ring holds any: the number copied, 0 only at the end of the pipe.
+	size_t take(char* dst, size_t n)
+	{
+		size_t got;
+		{
+			std::unique_lock<std::mutex> lk(mu);
+			cv_data.wait(lk, [&] { return count > 0 || eof; });
+			got = std::min(n, count);
+		}
+		const size_t first = std::min(got, ring.size() - tail);
+		memcpy(dst, ring.data() + tail, first);
+		memcpy(dst + first, ring.data(), got - first);
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			tail = (tail + got) % ring.size();
+			count -= got;
+		}
+		cv_space.notify_one();
+		return got;
+	}
+};
+
+// -merge: an input .ab file already sorted by (a, b), read through a buffer of its own: a regular file through stdio
+// (f), a pipe through a PipePump (pump, on fd).
 struct MergeInput
 {
 	std::string name;
 	FILE* f = nullptr;
+	int fd = -1;
+	std::unique_ptr<PipePump> pump;
 	std::vector<char> buf;
 	size_t pos = 0, len = 0, tail = 0;   // tail: bytes of an incomplete pair at its end
 	int64_t a = 0;
@@ -1178,8 +1298,25 @@ bool merge_read(MergeInput& m)
 	{
 		const size_t rest = m.len - m.pos;
 		memmove(m.buf.data(), m.buf.data() + m.pos, rest);
-		m.len = rest + fread(m.buf.data() + rest, 1, m.buf.size() - rest, m.f);
+		m.len = rest;
 		m.pos = 0;
+		if (m.pump)
+		{
+			// Whatever the pipe has, until at least one pair is complete (or the pipe ends).
+			while (m.len < AB_RECORD)
+			{
+				const size_t got = m.pump->take(m.buf.data() + m.len, m.buf.size() - m.len);
+				if (got == 0)
+				{
+					break;
+				}
+				m.len += got;
+			}
+		}
+		else
+		{
+			m.len += fread(m.buf.data() + rest, 1, m.buf.size() - rest, m.f);
+		}
 		if (m.len < AB_RECORD)
 		{
 			m.tail = m.len;
@@ -1208,10 +1345,43 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t
 		fprintf(stderr, "absort: %s is an input and the output (with -merge, write to another file)\n", m.name.c_str());
 		return false;
 	}
-	m.f = m.name == "-" ? stdin : fopen(m.name.c_str(), "rb");
+	const int fd = m.name == "-" ? 0 : open(m.name.c_str(), O_RDONLY);
+	if (fd < 0)
+	{
+		fprintf(stderr, "absort: cannot read %s: %s\n", m.name.c_str(), strerror(errno));
+		return false;
+	}
+	struct stat st;
+	const bool regular = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 	unsigned char h[AB_HEADER];
 	uint32_t version = 0;
-	if (!m.f || fread(h, 1, AB_HEADER, m.f) != AB_HEADER || memcmp(h, "NFAB", 4) != 0)
+	bool got_header;
+	if (regular)
+	{
+		m.f = fd == 0 ? stdin : fdopen(fd, "rb");
+		got_header = m.f && fread(h, 1, AB_HEADER, m.f) == AB_HEADER;
+	}
+	else
+	{
+		// A pipe: read the header directly (stdio would read ahead past it), the pairs then through a PipePump.
+		m.fd = fd;
+		size_t have = 0;
+		while (have < AB_HEADER)
+		{
+			const ssize_t r = read(fd, h + have, AB_HEADER - have);
+			if (r < 0 && errno == EINTR)
+			{
+				continue;
+			}
+			if (r <= 0)
+			{
+				break;
+			}
+			have += (size_t)r;
+		}
+		got_header = have == AB_HEADER;
+	}
+	if (!got_header || memcmp(h, "NFAB", 4) != 0)
 	{
 		fprintf(stderr, "absort: %s is not an .ab file (-merge reads only .ab files)\n", m.name.c_str());
 		return false;
@@ -1228,11 +1398,41 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t
 		return false;
 	}
 	m.buf.resize(AB_RECORD << 18);
+	if (!regular)
+	{
+		m.pump.reset(new PipePump(fd));
+	}
 	return true;
 }
 
+// Whether reading a -merge input failed (a read error on the file or the pipe).
+bool merge_failed(const MergeInput& m)
+{
+	return m.pump ? m.pump->err != 0 : ferror(m.f) != 0;
+}
+
+// Closes a -merge input (stdin stays open).
+void merge_close(MergeInput& m)
+{
+	if (m.pump)
+	{
+		m.pump.reset();
+		if (m.fd > 0)
+		{
+			close(m.fd);
+		}
+	}
+	else if (m.f && m.f != stdin)
+	{
+		fclose(m.f);
+	}
+	m.f = nullptr;
+	m.fd = -1;
+}
+
 // Merges .ab files that are each sorted, as absort writes them (all in (a, b) order, or all in shell order), into one, in
-// one pass and with a buffer of 3 MB per input, and removes the duplicates. An input that is not sorted stops the merge
+// one pass and with a buffer of 3 MB per input (a pipe input also read ahead by a thread into a 32 MB ring, see
+// PipePump), and removes the duplicates. An input that is not sorted stops the merge
 // with an error. With an exclude file (sorted the same way, read alongside, e.g. an existing store streamed from xz), the
 // pairs that are in it are left out as well, so the output holds only the pairs the exclude file does not have; it is
 // read only as far as the merged pairs go. order_opt 1 (-order shell) on (a, b) inputs: the merged pairs go through a
@@ -1547,7 +1747,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 	// A read error ends an input (or the exclude file) like its end would: the output is then incomplete, and removed.
 	for (MergeInput& m : in)
 	{
-		if (ferror(m.f))
+		if (merge_failed(m))
 		{
 			fprintf(stderr, "absort: reading %s failed\n", m.name.c_str());
 			return fail();
@@ -1555,7 +1755,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 	}
 	if (!exname.empty())
 	{
-		if (ferror(ex.f))
+		if (merge_failed(ex))
 		{
 			fprintf(stderr, "absort: reading the exclude file %s failed\n", ex.name.c_str());
 			return fail();
@@ -1615,10 +1815,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 		}
 		fprintf(stderr, "absort: %s: %llu pairs\n", m.name.c_str(), m.pairs);
 		total += m.pairs;
-		if (m.f != stdin)
-		{
-			fclose(m.f);
-		}
+		merge_close(m);
 	}
 	if (!exname.empty())
 	{
@@ -1630,10 +1827,7 @@ int merge_sorted(const std::vector<Input>& inputs, int side, int sym_opt, int or
 				"from %lld,%u on were not checked against it (fine if it has no pairs beyond them; if it was cut short, "
 				"its pairs after the cut are in the output)\n", ex.name.c_str(), ex.pairs, (long long)ex_end_a, ex_end_b);
 		}
-		if (ex.f != stdin)
-		{
-			fclose(ex.f);
-		}
+		merge_close(ex);
 		fprintf(stderr, "absort: merged %llu pairs of %zu files; %llu duplicates and %llu excluded pairs removed, wrote %llu "
 			"pairs (side %d) to %s in %.1f s\n", total, in.size(), total - written - excluded, excluded, written, side,
 			split ? split->dir.c_str() : outname.c_str(), now() - t0);
