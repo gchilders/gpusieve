@@ -72,7 +72,9 @@ const uint32_t NSHELL = 260;
 // symmetry (none or recip), where (a, b) order starts with a ~ -2^32 and the largest norms; (a, b) otherwise: an even or
 // both store holds a >= 0 only and already starts at its small pairs, and a rational side's norm ~ b * 10^k barely
 // depends on a. -order ab|shell overrides it.
-inline bool default_shell(uint32_t side, uint32_t sym) { return side == 1 && !(sym & EVEN); }
+// The default order of a sorted store: shell order (absort -order shell) for a rational store, and for an algebraic one
+// without the even symmetry; (a, b) for even and both stores, whose a >= 0 pairs already start small.
+inline bool default_shell(uint32_t side, uint32_t sym) { return (side == 0 || side == 1) && !(sym & EVEN); }
 inline uint32_t shell(int64_t a, uint64_t b)
 {
 	uint64_t m = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;   // |a|, also for a = -2^63

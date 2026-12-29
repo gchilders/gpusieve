@@ -24,10 +24,13 @@
 // order starts with a ~ -2^32, its largest pairs, so a run that stops at a relation target got only its worst relations
 // (Phi15, 2026-12-12: a C107 made a 19.4M matrix). The pairs are sorted by (a, b) as before and then spread over one
 // temporary file per shell (in -tmp DIR; together the size of the output), which are copied to the output in shell
-// order. Default when sorting (user 2026-12-13): shell for an algebraic store (side 1) without the even symmetry (-sym
-// none or recip), (a, b) for the rest (even and both stores hold a >= 0 and already start at their small pairs; a
-// rational side's norm barely depends on a); absym::default_shell(). Stores sorted before 2026-12-12 are all in (a, b)
-// order: to merge new pairs into one, or to exclude one, sort the new pairs with -order ab. With -merge the default is
+// order. Default when sorting (user 2026-12-13, rational stores too since 2026-12-28): shell for a rational store and
+// for an algebraic store without the even symmetry (-sym none or recip); (a, b) for even and both stores, which hold
+// a >= 0 and already start at their small pairs. For a rational store the fixed side's norm barely depends on a, and
+// what varies is the other side, whose norm grows with max(|a|, b)^d: shell order puts the pairs best for every target
+// first (NFS_factory reads .ab files in file order and ignores the order flag, checked 2026-12-28); absym::default_shell().
+// Stores sorted before 2026-12-12 (side 1) or 2026-12-28 (side 0) are in (a, b) order: to merge new pairs into one, or
+// to exclude one, sort the new pairs with -order ab (a merge or an exclude refuses mixed orders). With -merge the default is
 // the inputs' own order (a merge never converts unless asked); the inputs and the exclude file must all be in one
 // order; -order shell on (a, b) inputs writes the merge in shell order (this converts a store: absort -merge -order shell
 // -o new.ab old.ab), and shell inputs are merged in shell order (-order ab on them is refused).
@@ -1852,7 +1855,8 @@ int usage()
 		"     so the output is only what the inputs add to it\n"
 		"  -sym: a symmetric store (one pair per orbit, see absym.h); default: the symmetry in the .ab inputs' headers\n"
 		"  -order shell: the output in (shell(a, b), a, b) order, smallest max(|a|, b) first (header flags bit 4), through\n"
-		"     temporary files in DIR the size of the output; with -merge, converts (a, b)-ordered inputs. Default: (a, b)\n"
+		"     temporary files in DIR the size of the output; with -merge, converts (a, b)-ordered inputs. Default when\n"
+		"     sorting: shell, except for even and both stores; -order ab for a store to merge with an older (a, b) one\n"
 		"  -split DIR: shell order as compressed part files per shell in DIR (header.ab.xz, shell_NNN_pKKKK.xz, shells.txt)\n"
 		"     with no temporary files the size of the output: cat header.ab.xz shell_*.xz is the store. -part N: pairs per\n"
 		"     part (default 100M); -compress: the command each part goes through, -threads at a time (default xz with the\n"
@@ -2143,12 +2147,13 @@ int main(int argc, char** argv)
 	{
 		fprintf(stderr, "absort: symmetric store (%s): pairs in canonical form, one per orbit\n", absym::name(g_sym));
 	}
-	// The output order: -order if given, else by the side and symmetry now known (absym::default_shell: shell for an
-	// algebraic store without the even symmetry).
+	// The output order: -order if given, else by the side and symmetry now known (absym::default_shell: shell unless the
+	// store has the even symmetry).
 	const bool shell_out = order_opt >= 0 ? order_opt == 1 : absym::default_shell((uint32_t)side, g_sym);
 	if (shell_out && order_opt < 0)
 	{
-		fprintf(stderr, "absort: algebraic store without even symmetry: writing it in shell order (-order ab for (a, b))\n");
+		fprintf(stderr, "absort: %s store without even symmetry: writing it in shell order (-order ab for (a, b))\n",
+			side == 0 ? "rational" : "algebraic");
 	}
 
 	// Bounds of the chunks (lines or records), and batches of chunks that fit into memory.

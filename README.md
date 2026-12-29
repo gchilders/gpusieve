@@ -128,10 +128,13 @@ ends in a partial pair.
 **Store order.** A run that stops at a relation target reads a store from its start, so the start should hold the pairs
 with the smallest norms. By default absort sorts by (a, b), which for a store with negative a begins at a ≈ −2^32, the
 largest pairs. With `-order shell` it sorts by the size class of max(|a|, b) first (four classes per power of 2), then by
-(a, b), and marks the header (flags bit 4). This is the default for an algebraic store (side 1) without the even
-symmetry; on a Φ15 store it cut a C107's matrix from 19.4M to 1.55M. Even and both stores (a ≥ 0 only) and rational
-stores stay in (a, b) order. `absort -merge` keeps its inputs' order and refuses to mix orders, so new pairs for an older
-(a, b) store must be sorted with `-order ab`; `absort -merge -order shell -o new.ab old.ab` converts a store.
+(a, b), and marks the header (flags bit 4). This is the default for every store without the even symmetry: algebraic
+(side 1) since 2026-12-12, when it cut a C107's matrix on a Φ15 store from 19.4M to 1.55M, and rational (side 0) since
+2026-12-28, since what varies between the targets of a rational store is the algebraic side, whose norm grows with
+max(|a|, b)^d. Even and both stores (a ≥ 0 only) stay in (a, b) order. NFS_factory reads a store in file order and does
+not look at the order flag, so either order works for it. `absort -merge` keeps its inputs' order and refuses to mix
+orders, so new pairs for an older (a, b) store must be sorted with `-order ab`; `absort -merge -order shell -o new.ab
+old.ab` converts a store.
 
 **Split stores.** `-order shell` stages the whole output in temporary files, which a merge of several terabytes of
 stores cannot afford. `-split DIR` (instead of `-o`) writes the shell-ordered store as compressed files per shell with
