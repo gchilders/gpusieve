@@ -221,9 +221,11 @@ canonical form, so each orbit is stored once, and `abexpand` writes every pair o
 xz -T0 -dc store.ab.xz | abexpand | NFS_factory_gpu number.poly - rels.txt
 ```
 
-NFS_factory ignores the header's flags, and would read the canonical pairs alone (half or a quarter of the relations),
-unless it is patched to refuse a file whose flags have bits 1-2 set (a check in `read_batch_from_ab_file`). NFS_factory's text output (`format: keys`)
-carries no flags, so when a symmetric survivor file is checked and the smooth pairs sorted again, name the symmetry:
+NFS_factory as released ignores the header's flags, and would read the canonical pairs alone (half or a quarter of the
+relations) with no error: the symmetry bits are *incompatible* bits in the sense of [The flags word](#the-flags-word),
+and the branch `symmetric-store-guard` of [gchilders/NFS_factory](https://github.com/gchilders/NFS_factory) makes it
+refuse such a file (a check in `read_batch_from_ab_file`). NFS_factory's text output (`format: keys`) carries no flags,
+so when a symmetric survivor file is checked and the smooth pairs sorted again, name the symmetry:
 `absort -side 1 -sym both -o store.ab c.txt`.
 
 The sieve region of a special-q is not exactly the image of its partners' regions (J also depends on the dummy side's
@@ -454,6 +456,32 @@ Note that the BOINC API redirects standard error to `stderr.txt` in the working 
 A 16-byte header (`"NFAB"`, then version 1, side and flags as 32-bit integers), then 12 bytes per pair: `a` as a 64-bit
 and `b` as a 32-bit integer, little-endian. This is NFS_factory's format of only a and b. gpusieve writes the survivors
 of each special-q before the next, in ascending order of special-q, and does not remove duplicates between special-q.
+
+### The flags word
+
+NFS_factory defines bit 0 of the flags and reads nothing else, and a reader that does the same stays correct as long as
+no bit it ignores changes what the pairs are. The bits are therefore of two kinds (`absym.h`):
+
+| Bits | Kind | Meaning |
+|---|---|---|
+| 0 | informational | The pairs were validated when the file was made (NFS_factory's `RelationsToBinaryFormat`). |
+| 1-2 | incompatible | The symmetry of a store of one pair per orbit: bit 1 even, bit 2 reciprocal, both for both ([Symmetric polynomials](#symmetric-polynomials)). |
+| 3, 5-7 | informational | Free. |
+| 4 | informational | Shell order: the pairs are sorted by (shell(a, b), a, b), smallest max(|a|, b) first, instead of by (a, b) (Store order under [Sort into a store](#4-sort-into-a-store)). |
+| 8-15 | incompatible | The scale k of a scaled reciprocal symmetry (0: k = 1), a prime, and only with bit 2. |
+| 16-31 | incompatible | Free. |
+
+- An **informational** bit tells a reader something it may use, and may ignore: the pairs are the same pairs either way.
+- An **incompatible** bit changes what the pairs are, so a reader that does not know it must refuse the file instead
+  of reading it as it is. A symmetric store read as a plain one gives a half or a quarter of the relations, with no
+  error to show for it; that is what the rule is for.
+
+The tools here keep to it: absort, absplit, ab2keys, abhash and abexpand refuse a file whose flags have an incompatible
+bit they do not know (`absym::readable`), and ignore the informational bits they do not use. A new informational bit
+takes the next free one of 3 and 5-7, a new incompatible bit the next free one from 16. NFS_factory as released reads
+every file; the branch `symmetric-store-guard` of [gchilders/NFS_factory](https://github.com/gchilders/NFS_factory)
+makes it refuse the symmetry bits, and a generic refusal of unknown incompatible bits is the change to propose there once
+this layout is agreed.
 
 ## Tools
 

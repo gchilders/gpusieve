@@ -1400,6 +1400,11 @@ bool merge_open(MergeInput& m, const std::string& outname, uint32_t* s, uint32_t
 		fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", m.name.c_str(), version);
 		return false;
 	}
+	if (!absym::readable(flags))
+	{
+		fprintf(stderr, "absort: %s has header flags 0x%x this absort cannot read (an unknown incompatible bit, or a bad symmetry; see absym.h)\n", m.name.c_str(), flags);
+		return false;
+	}
 	m.buf.resize(AB_RECORD << 18);
 	if (!regular)
 	{
@@ -2075,6 +2080,11 @@ int main(int argc, char** argv)
 			if (version != 1)
 			{
 				fprintf(stderr, "absort: %s is an .ab file of version %u, not 1\n", in.name.c_str(), version);
+				return 1;
+			}
+			if (!absym::readable(flags))
+			{
+				fprintf(stderr, "absort: %s has header flags 0x%x this absort cannot read (an unknown incompatible bit, or a bad symmetry; see absym.h)\n", in.name.c_str(), flags);
 				return 1;
 			}
 			if (ab_side < 0)

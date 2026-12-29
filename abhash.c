@@ -27,6 +27,10 @@ int main(void)
 		fprintf(stderr, "abhash: not an .ab stream\n");
 		return 1;
 	}
+	if (h[14] || h[15]) {   // flags bits 16-31: incompatible bits this version does not know (absym.h)
+		fprintf(stderr, "abhash: header flags 0x%02x%02x%02x%02x this abhash cannot read (an unknown incompatible bit, see absym.h)\n", h[15], h[14], h[13], h[12]);
+		return 1;
+	}
 	unsigned long long n = 0;
 	uint64_t sum = 0, x = 0;
 	size_t have = 0, got;

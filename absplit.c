@@ -33,6 +33,7 @@
 #define IN_SIZE ((size_t)RECORD << 20)    // 12 MB of whole records
 #define OUT_SIZE ((size_t)RECORD << 19)
 #define SYM_FLAGS 0xff06u                  // bits 1-2 of the header's flags: the symmetry; 8-15: its scale (absym.h)
+#define UNKNOWN_FLAGS 0xffff0000u          // incompatible bits this version does not know: refuse the file (absym.h)
 
 typedef struct
 {
@@ -186,6 +187,14 @@ int main(int argc, char** argv)
 		}
 		memcpy(&in_side, h + 8, 4);
 		memcpy(&in_flags, h + 12, 4);
+		if (in_flags & UNKNOWN_FLAGS)
+		{
+			fprintf(stderr, "absplit: %s has header flags 0x%x this absplit cannot read (an unknown incompatible bit, see absym.h)\n",
+				name, in_flags);
+			status = 1;
+			if (f != stdin) fclose(f);
+			break;
+		}
 		in_flags &= SYM_FLAGS;
 		if (!opened)
 		{

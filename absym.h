@@ -68,6 +68,21 @@ inline uint32_t to_flags(uint32_t sym) { return ((sym & KIND_MASK) << FLAG_SHIFT
 // output is in no order.
 const uint32_t ORDER_SHELL = 1u << 4;
 const uint32_t NSHELL = 260;
+
+// The flags word of an .ab header, by what a reader that does not know a bit must do with it. NFS_factory, whose format
+// this is, defines bit 0 and reads nothing else, and every reader that keeps to that stays correct as long as a bit it
+// ignores cannot change what the pairs are. So the bits are of two kinds:
+//   informational: a reader may ignore them. Bit 0, the pairs were validated when the file was made (NFS_factory);
+//     bit 4, shell order (ORDER_SHELL). Bits 3 and 5-7 are free for more.
+//   incompatible: the pairs mean something else when such a bit is set, so a reader that does not know it must refuse
+//     the file instead of reading it as it is. Bits 1-2, the symmetry (one pair per orbit, FLAG_SHIFT); bits 8-15, its
+//     scale k (SCALE_MASK). Bits 16-31 are free for more.
+// A reader of this version accepts a file when readable(flags): no incompatible bit it does not know, and a symmetry
+// word that is valid (a scale only with RECIP, and a prime).
+const uint32_t FLAG_VALIDATED = 1u;
+const uint32_t FLAGS_INFORMATIONAL = 0xf9u;                 // bits 0 and 3-7
+const uint32_t FLAGS_INCOMPATIBLE_KNOWN = FLAG_MASK;         // bits 1-2 and 8-15
+inline bool readable(uint32_t flags) { return !(flags & ~(FLAGS_INFORMATIONAL | FLAGS_INCOMPATIBLE_KNOWN)) && valid(from_flags(flags)); }
 // absort's default order for a new store (user 2026-12-13): shell for an algebraic side (header side 1) without the even
 // symmetry (none or recip), where (a, b) order starts with a ~ -2^32 and the largest norms; (a, b) otherwise: an even or
 // both store holds a >= 0 only and already starts at its small pairs, and a rational side's norm ~ b * 10^k barely

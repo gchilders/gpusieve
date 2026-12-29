@@ -64,8 +64,8 @@ int main(int argc, char** argv)
 			fprintf(stderr, "abexpand: %s is an .ab file of version %u, not 1\n", name, version); status = 1; if (f != stdin) fclose(f); break;
 		}
 		const uint32_t s = absym::from_flags(flags);
-		if (!absym::valid(s) || (s && !(s & absym::KIND_MASK))) {
-			fprintf(stderr, "abexpand: %s has an unknown symmetry in its flags (0x%x)\n", name, flags); status = 1; if (f != stdin) fclose(f); break;
+		if (!absym::readable(flags)) {   // an unknown incompatible bit, or a bad symmetry (absym.h)
+			fprintf(stderr, "abexpand: %s has header flags 0x%x this abexpand cannot read (an unknown incompatible bit, or a bad symmetry; see absym.h)\n", name, flags); status = 1; if (f != stdin) fclose(f); break;
 		}
 		if (side0 == ~0u) {
 			side0 = side; sym = s;

@@ -28,6 +28,15 @@ static int64_t gcd(int64_t x, int64_t y) { x = x < 0 ? -x : x; y = y < 0 ? -y : 
 
 int main()
 {
+	// The flags word of an .ab header (absym.h): informational bits may be set freely, the known incompatible bits must
+	// form a valid symmetry, and any other bit makes the file unreadable.
+	for (uint32_t f : { 0u, 1u, 0x10u, 0x11u, 0xf9u, 0x2u, 0x4u, 0x6u, 0x204u, 0x306u, 0xf9u | 0x204u, 0xfb04u })
+		CHECK(absym::readable(f), "flags 0x%x should be readable", f);
+	for (uint32_t f : { 0x202u, 0x200u, 0x404u, 0x10000u, 0x80000000u, 0x10002u, 0x100u })
+		CHECK(!absym::readable(f), "flags 0x%x should not be readable", f);
+	CHECK(absym::FLAGS_INFORMATIONAL == 0xf9u && absym::FLAGS_INCOMPATIBLE_KNOWN == 0xff06u && absym::ORDER_SHELL == 0x10u && absym::FLAG_VALIDATED == 1u, "flag layout");
+	CHECK(!(absym::FLAGS_INFORMATIONAL & absym::FLAGS_INCOMPATIBLE_KNOWN), "informational and incompatible bits overlap");
+
 	const double s2 = std::sqrt(2.0), s3 = std::sqrt(3.0);
 	struct T { const char* name; std::vector<long long> c; double skew; uint32_t want; };
 	const std::vector<T> tests = {
